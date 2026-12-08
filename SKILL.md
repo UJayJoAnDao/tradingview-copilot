@@ -39,7 +39,7 @@ description: 不用任何 LLM API Key，直接操作使用者瀏覽器裡已開�
 | 呼叫 | 說明 |
 |---|---|
 | `await TVC.analyze(n=300, history=1000)` | 補載歷史 → 回傳 `{info, load, edge, levels, smc, studies}`，分析一律用這個 |
-| `TVC.edge()` | 有實證支持的趨勢／動能狀態：`trendBias`（收盤 vs EMA50＋EMA20 vs EMA50）、`aboveSma{50,100,200}`、`momentumPct{ret20,ret60}`、`donchian20/55 {high, low, lastBreakout}` |
+| `TVC.edge()` | 有實證支持的趨勢／動能＋執行摩擦狀態：`trendBias`、`aboveSma{50,100,200}`、`momentumPct{ret20,ret60}`、`donchian20/55`、`friction{riskDistPct,spotCostR,perpCostR,highFriction}`、`session{nyTime,bucket,volNote}`、`execution{stop15Atr,breakeven1R,target3R,chandelier2Atr}` |
 | `await TVC.ensureBars(n)` | 往左補載到至少 n 根（到最早資料為止），回傳 `{before, loaded, endOfData}` |
 | `TVC.info()` | 商品、時框、已載入 K 線數與起始日期、可視時間範圍、目前 AI 繪圖數 |
 | `TVC.bars(n=300)` | 最近 n 根 `{time,open,high,low,close,volume}`（time 為 Unix 秒） |
@@ -86,7 +86,8 @@ description: 不用任何 LLM API Key，直接操作使用者瀏覽器裡已開�
   2. 關鍵支撐與壓力價位
   3. 進場／停損／停利與盈虧比；**盤面沒有高勝率機會就直說「目前無明確設定」**，並說明在等什麼條件
   4. **觀點失效價位（Invalidation）**
-- 盈虧比規劃至少 1:2；停損放在結構外（前低／前高外），可參考 1～1.5 倍 ATR。
+- 盈虧比規劃至少 1:2，**優先採用非對稱出場**（`1.5×ATR` 初始停損＋達 `+1R` 移至保本看 `3R`，或 `2×ATR Chandelier` 移動停損，對應 `edge().execution`）；**突破型態不建議等回踩掛限價單**（實證存在極端逆向選擇，會錯過直接拉開的真突破、吃滿假突破）。
+- 報告必須檢查 `edge().friction` 與 `edge().session`：若 `friction.highFriction === true`（`spotCostR > 0.12R`，例如 1H），明確警示摩擦過高、不建議直接開單；若處於紐約開盤重疊（`US_Open_Overlap`）或 ETF 定價窗（`US_Afternoon_Fix`），提醒依 ATR 縮倉、勿壓縮停損（時區用來做風控避雷，不當單一神時區重壓）。
 - 主要進場設定要標**證據等級**（強／中／弱／無，依下節），例：「設定：日線順勢突破 Donchian20（證據：中）」。
 - 結尾提醒風險管理，不做獲利保證；這不是投資建議。
 

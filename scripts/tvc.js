@@ -497,7 +497,45 @@
   }
 
   /**
-   * 有實證支持的「趨勢／動能」狀態（依 ta-backtest 回測與文獻，見 references/evidence.md）。
+   * 依 America/New_York 時鐘（自動跟隨美東夏令時間，對應 Schmidt & Kraft 2026）分類交易時段。
+   */
+  function nySession(unixSec) {
+    const dt = new Date((unixSec ? unixSec * 1000 : Date.now()));
+    try {
+      const parts = Object.fromEntries(
+        new Intl.DateTimeFormat('en-US', {
+          timeZone: 'America/New_York', weekday: 'short', hour: '2-digit', minute: '2-digit', hour12: false,
+        }).formatToParts(dt).map((p) => [p.type, p.value]),
+      );
+      const wd = parts.weekday;
+      const hr = Number(parts.hour) % 24;
+      const nyTime = `${wd} ${String(hr).padStart(2, '0')}:${parts.minute} NY`;
+      let bucket = 'Late_Transition';
+      let volNote = '盤後過渡時段（量能約 0.86×）';
+      if (wd === 'Sat' || wd === 'Sun') {
+        bucket = 'Weekend';
+        volNote = '週末低流動性（量能約 0.80×），避免 1H/4H 突破追單';
+      } else if (hr >= 8 && hr < 12) {
+        bucket = 'US_Open_Overlap';
+        volNote = '美股開盤重疊高峰（量能約 1.68×、振幅 145bp），務必依 ATR 縮倉、勿壓縮停損';
+      } else if (hr >= 12 && hr < 16) {
+        bucket = 'US_Afternoon_Fix';
+        volNote = '美盤午後＋ETF 定價窗（15–16 NY，量能約 1.15×），短時框雙向掃盤多';
+      } else if (hr >= 3 && hr < 8) {
+        bucket = 'London';
+        volNote = '歐洲／倫敦時段（量能約 0.99×）';
+      } else if (hr >= 19 || hr < 3) {
+        bucket = 'Asia';
+        volNote = '亞洲時段（量能約 0.89×）';
+      }
+      return { nyTime, bucket, volNote };
+    } catch (_) {
+      return { nyTime: null, bucket: 'unknown', volNote: '無法解析紐約時區' };
+    }
+  }
+
+  /**
+   * 有實證支持的「趨勢／動能＋執行摩擦＋時段＋非對稱出場」狀態（v1.3，見 references/evidence.md）。
    * 注意最後一根可能還沒收盤；donchian 的 high/low 是「不含最後一根」的前 N 根高低點（收盤突破它才算訊號）。
    */
   function edge() {
@@ -526,6 +564,17 @@
       ? (last.close > e50 && e20 > e50 ? 'up' : last.close < e50 && e20 < e50 ? 'down' : 'neutral') : 'neutral';
     const c20 = chan(20, n - 1), c55 = chan(55, n - 1);
     const r = (v) => (v == null ? null : Number((v * 100).toFixed(2)));
+
+    // v1.3 執行摩擦閘門（Schwarz 2025 / Jensen 2026）與非對稱出場參考
+    const atr14 = calcAtr(bs, 14);
+    const riskDist = atr14 > 0 ? 1.5 * atr14 : null;
+    const riskFrac = riskDist && last.close > 0 ? riskDist / last.close : null;
+    const spotCostR = riskFrac ? Number((0.0025 / riskFrac).toFixed(3)) : null;
+    const perpCostR = riskFrac ? Number((0.0010 / riskFrac).toFixed(3)) : null;
+    const highFriction = spotCostR != null && spotCostR > 0.12;
+    const recent20Cl = cl.slice(-20);
+    const hhClose20 = Math.max(...recent20Cl), llClose20 = Math.min(...recent20Cl);
+
     return {
       symbol: symbolKey(), resolution: chart().resolution(), lastClose: roundPrice(last.close), lastBarTime: last.time,
       trendBias: bias,                                   // 收盤 vs EMA50 且 EMA20 vs EMA50（回測中當高時框濾網最有用）
@@ -533,6 +582,24 @@
       momentumPct: { ret20: r(ret(20)), ret60: r(ret(60)) },   // 時間序列動能：20／60 根報酬
       donchian20: c20 && { high: roundPrice(c20.high), low: roundPrice(c20.low), lastBreakout: lastBreakout(20) },
       donchian55: c55 && { high: roundPrice(c55.high), low: roundPrice(c55.low), lastBreakout: lastBreakout(55) },
+      friction: {
+        riskDistPct: r(riskFrac),                        // 1.5×ATR 初始停損寬度（%）
+        spotCostR,                                       // 現貨來回 25bp 吃掉多少 R
+        perpCostR,                                       // 永續來回 10bp 吃掉多少 R
+        highFriction,                                    // >0.12R 即高摩擦（如 1H），實證扣費後幾乎必虧
+        note: highFriction
+          ? '高摩擦警示：1.5×ATR 停損過窄，現貨來回成本超過 0.12R，不建議直接開單（改看 4H/1D）'
+          : '摩擦可控：停損距離足以吸收交易成本（仍須配合日線方向）',
+      },
+      session: nySession(last.time),
+      execution: atr14 > 0 ? {
+        atr14: roundPrice(atr14),
+        stop15Atr: { long: roundPrice(last.close - riskDist), short: roundPrice(last.close + riskDist) },
+        breakeven1R: { long: roundPrice(last.close + riskDist), short: roundPrice(last.close - riskDist) },
+        target3R: { long: roundPrice(last.close + 3 * riskDist), short: roundPrice(last.close - 3 * riskDist) },
+        chandelier2Atr: { long: roundPrice(hhClose20 - 2 * atr14), short: roundPrice(llClose20 + 2 * atr14) },
+        avoidLimitPullbackOnBreakout: true,              // 實證顯示突破等回踩限價單會錯過大波段、吃滿假突破
+      } : null,
     };
   }
 
@@ -542,6 +609,6 @@
     return { info: info(), load, edge: edge(), levels: levels(n), smc: smc(n), studies: studies() };
   }
 
-  window.TVC = { version: '1.2.0', info, bars, ensureBars, analyze, edge, studies, levels, smc, draw, clearAi, listAi, setSymbol, setResolution };
+  window.TVC = { version: '1.3.0', info, bars, ensureBars, analyze, edge, studies, levels, smc, draw, clearAi, listAi, setSymbol, setResolution };
   return { ok: true, version: window.TVC.version, ...info() };
 })();
