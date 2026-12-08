@@ -8,7 +8,8 @@
  *   src/content/page-bridge.js、src/lib/quant.js
  *
  * 使用方式：把整份檔案內容貼進頁面執行一次（重複執行安全），之後呼叫：
- *   await TVC.analyze(n, history)    補足歷史後一次回傳 info／levels／smc／studies（建議用這個）
+ *   await TVC.analyze(n, history)    補足歷史後一次回傳 info／edge／levels／smc／studies（建議用這個）
+ *   TVC.edge()                       有實證支持的趨勢／動能狀態（趨勢方向、20/60 根動能、Donchian 20/55）
  *   await TVC.ensureBars(n)          往左補載歷史 K 線到至少 n 根（不移動畫面）
  *   TVC.info()                       商品／時框／K 線數
  *   TVC.bars(n)                      最近 n 根 K 線 [{time,open,high,low,close,volume}]
@@ -495,12 +496,52 @@
     return { resolution: target, settled: false };
   }
 
-  /** 一次完成：補足歷史 → 支撐壓力＋指標＋SMC（建議分析時都用這個） */
-  async function analyze(n = 300, history = 1000) {
-    const load = await ensureBars(Math.max(history, n));
-    return { info: info(), load, levels: levels(n), smc: smc(n), studies: studies() };
+  /**
+   * 有實證支持的「趨勢／動能」狀態（依 ta-backtest 回測與文獻，見 references/evidence.md）。
+   * 注意最後一根可能還沒收盤；donchian 的 high/low 是「不含最後一根」的前 N 根高低點（收盤突破它才算訊號）。
+   */
+  function edge() {
+    const bs = bars(5000);
+    if (bs.length < 60) throw new Error('K 線不足 60 根，無法計算趨勢狀態。');
+    const cl = bs.map((b) => b.close);
+    const n = bs.length, last = bs[n - 1];
+    const sma = (p) => (n >= p ? cl.slice(-p).reduce((a, v) => a + v, 0) / p : null);
+    const ret = (p) => (n > p ? cl[n - 1] / cl[n - 1 - p] - 1 : null);
+    const chan = (p, end) => {
+      const w = bs.slice(Math.max(0, end - p), end);
+      return w.length < p ? null : { high: Math.max(...w.map((b) => b.high)), low: Math.min(...w.map((b) => b.low)) };
+    };
+    const lastBreakout = (p, look = 10) => {
+      for (let i = n - 1; i >= Math.max(p + 1, n - look); i--) {
+        const ch = chan(p, i), chp = chan(p, i - 1);
+        if (!ch || !chp) break;
+        if (bs[i].close > ch.high && !(bs[i - 1].close > chp.high)) return { dir: 'up', barsAgo: n - 1 - i, time: bs[i].time, level: roundPrice(ch.high) };
+        if (bs[i].close < ch.low && !(bs[i - 1].close < chp.low)) return { dir: 'down', barsAgo: n - 1 - i, time: bs[i].time, level: roundPrice(ch.low) };
+      }
+      return null;
+    };
+    const s50 = sma(50), s100 = sma(100), s200 = sma(200);
+    const e20 = calcEma(cl, 20), e50 = calcEma(cl, 50);
+    const bias = e20 != null && e50 != null
+      ? (last.close > e50 && e20 > e50 ? 'up' : last.close < e50 && e20 < e50 ? 'down' : 'neutral') : 'neutral';
+    const c20 = chan(20, n - 1), c55 = chan(55, n - 1);
+    const r = (v) => (v == null ? null : Number((v * 100).toFixed(2)));
+    return {
+      symbol: symbolKey(), resolution: chart().resolution(), lastClose: roundPrice(last.close), lastBarTime: last.time,
+      trendBias: bias,                                   // 收盤 vs EMA50 且 EMA20 vs EMA50（回測中當高時框濾網最有用）
+      aboveSma: { sma50: s50 == null ? null : last.close > s50, sma100: s100 == null ? null : last.close > s100, sma200: s200 == null ? null : last.close > s200 },
+      momentumPct: { ret20: r(ret(20)), ret60: r(ret(60)) },   // 時間序列動能：20／60 根報酬
+      donchian20: c20 && { high: roundPrice(c20.high), low: roundPrice(c20.low), lastBreakout: lastBreakout(20) },
+      donchian55: c55 && { high: roundPrice(c55.high), low: roundPrice(c55.low), lastBreakout: lastBreakout(55) },
+    };
   }
 
-  window.TVC = { version: '1.1.0', info, bars, ensureBars, analyze, studies, levels, smc, draw, clearAi, listAi, setSymbol, setResolution };
+  /** 一次完成：補足歷史 → 支撐壓力＋指標＋SMC＋趨勢狀態（建議分析時都用這個） */
+  async function analyze(n = 300, history = 1000) {
+    const load = await ensureBars(Math.max(history, n));
+    return { info: info(), load, edge: edge(), levels: levels(n), smc: smc(n), studies: studies() };
+  }
+
+  window.TVC = { version: '1.2.0', info, bars, ensureBars, analyze, edge, studies, levels, smc, draw, clearAi, listAi, setSymbol, setResolution };
   return { ok: true, version: window.TVC.version, ...info() };
 })();

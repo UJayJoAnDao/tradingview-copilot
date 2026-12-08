@@ -38,21 +38,22 @@ description: 不用任何 LLM API Key，直接操作使用者瀏覽器裡已開�
 
 | 呼叫 | 說明 |
 |---|---|
-| `await TVC.analyze(n=300, history=1000)` | 補載歷史 → 回傳 `{info, load, levels, smc, studies}`，分析一律用這個 |
+| `await TVC.analyze(n=300, history=1000)` | 補載歷史 → 回傳 `{info, load, edge, levels, smc, studies}`，分析一律用這個 |
+| `TVC.edge()` | 有實證支持的趨勢／動能狀態：`trendBias`（收盤 vs EMA50＋EMA20 vs EMA50）、`aboveSma{50,100,200}`、`momentumPct{ret20,ret60}`、`donchian20/55 {high, low, lastBreakout}` |
 | `await TVC.ensureBars(n)` | 往左補載到至少 n 根（到最早資料為止），回傳 `{before, loaded, endOfData}` |
 | `TVC.info()` | 商品、時框、已載入 K 線數與起始日期、可視時間範圍、目前 AI 繪圖數 |
 | `TVC.bars(n=300)` | 最近 n 根 `{time,open,high,low,close,volume}`（time 為 Unix 秒） |
 | `TVC.studies()` | 圖上指標名稱與最新一根的數值 |
 | `TVC.levels(n=300)` | `lastClose, lastBarTime, coverage, atr14, ema20/50/200 {value, reliable}, rsi14, supports[], resistances[], swing{high,low,impulse}, recentSwingHighs/Lows` |
 | `TVC.smc(n=300)` | `coverage, marketBias, structureBreaks[](BOS/CHoCH), unmitigatedFvgs[], orderBlocks[]` |
-
-`coverage` 說明實際用了哪些資料：`analysisBars／analysisFrom～analysisTo`（支撐壓力、SMC 結構）、
-`indicatorBars／indicatorFrom`（EMA、RSI）、`fvgAndObBars／fvgAndObFrom`（FVG 與訂單塊只看最近 120 根）。
 | `await TVC.draw(items)` | 批次畫圖，回傳 `{drawn, created[], errors[]}` |
 | `await TVC.clearAi()` | **只**清除 TVC 在目前商品畫的圖，不碰使用者自己的繪圖 |
 | `TVC.listAi()` | TVC 畫過的圖 |
 | `await TVC.setSymbol('BINANCE:ETHUSDT')` | 切換商品並等 K 線載入 |
 | `await TVC.setResolution('60')` | 切換時框（`1`,`5`,`15`,`60`,`240`,`1D`,`1W`…） |
+
+`coverage` 說明實際用了哪些資料：`analysisBars／analysisFrom～analysisTo`（支撐壓力、SMC 結構）、
+`indicatorBars／indicatorFrom`（EMA、RSI）、`fvgAndObBars／fvgAndObFrom`（FVG 與訂單塊只看最近 120 根）。
 
 `supports[]` / `resistances[]` 每筆：`zoneLow, zoneHigh, midPrice, touches, strength, firstTouchTime, lastTouchTime, distanceAtr`。
 `touches` 越多、`strength` 越高越重要；`distanceAtr` 是離現價幾個 ATR。
@@ -80,12 +81,31 @@ description: 不用任何 LLM API Key，直接操作使用者瀏覽器裡已開�
 - 報告開頭用一行交代**資料範圍**（取自 `coverage`），例：
   「資料：BINANCE:BTCUSDT 日線，支撐壓力與結構看近 300 根（2026-02-12～2026-12-08），均線用 1000 根計算。」
 - 交易觀點必須條列：
-  1. 市場結構與動能證據（均線排列、HH/HL 或 LH/LL、RSI、SMC bias）
+  1. 趨勢與動能（**先看 `edge`**：`trendBias`、20／60 根動能、Donchian 通道位置與最近突破），再補均線排列、HH/HL 或 LH/LL、SMC bias。
+     `edge()` 算的是**目前時框**；分析 4H／1H 時要另外取日線方向：`await TVC.setResolution('1D')` → `TVC.edge()` → 切回原時框（算在切換次數限制內）。
   2. 關鍵支撐與壓力價位
   3. 進場／停損／停利與盈虧比；**盤面沒有高勝率機會就直說「目前無明確設定」**，並說明在等什麼條件
   4. **觀點失效價位（Invalidation）**
 - 盈虧比規劃至少 1:2；停損放在結構外（前低／前高外），可參考 1～1.5 倍 ATR。
+- 主要進場設定要標**證據等級**（強／中／弱／無，依下節），例：「設定：日線順勢突破 Donchian20（證據：中）」。
 - 結尾提醒風險管理，不做獲利保證；這不是投資建議。
+
+## 實證權重（文獻＋自家回測，細節見 `references/evidence.md`）
+
+2026-12 用 12 個幣種（2017～2026）與 77 檔美股（1995～2026）、每種方法數百到數萬次訊號，對隨機進場、洗牌假資料、樣本內外做過回測。給計畫時照這個權重：
+
+| 類型 | 加密貨幣 | 美股大型股 | 怎麼用 |
+|---|---|---|---|
+| 順日線趨勢的突破／動能：Donchian 20/55 收盤突破、順勢 BOS、三角收斂與雙頂底頸線收盤突破、大實體位移 K（FVG 形成） | **中**（日線扣成本約 +0.1R／筆，12 幣中 9～12 個為正） | 無 | 首選設定；4H 要低手續費＋日線同向才勉強為正 |
+| 持倉型趨勢濾網：收盤 > SMA50、20～60 日動能 > 0 | **中～強**（Sharpe 與回撤都勝過一直持有） | 弱（只降回撤、不增報酬） | 決定「能不能做多／該不該減碼」 |
+| 多時框：只做與日線 `trendBias` 同向的 4H／1H 訊號 | **最穩定的改善** | — | 逆日線方向的設定一律降級 |
+| 逆勢／反轉：支撐壓力區反彈、掃流動性（假跌破收回）、RSI 30/70、CHoCH 抄底摸頭、訂單塊回測 | 無（多數為負） | 無 | 不可當主要進場理由；要提就註明「回測無優勢」 |
+| 諧波（加特利、蝙蝠、蝴蝶、螃蟹）、斐波那契回撤價位 | 無（不比隨機假價位好） | 無 | 使用者要求才畫，並註明不是高勝率依據 |
+| 「FVG 會被回補」當目標價 | 無（回補率＝同距離隨機價位） | 無 | FVG 只當動能證據，不當磁鐵 |
+| 1 小時以下時框的任何設定 | 扣成本後全為負 | — | 只用來細修進場點，方向與設定看日線／4H |
+
+- 支撐壓力區仍可用來**放停損與停利**（結構外），只是「碰到就反彈」本身沒有優勢。
+- 優勢很小、回撤很常見：強調部位控制（單筆風險 ≤ 1～2%），不要因為「型態很漂亮」放大部位。
 
 常用指令範本（使用者說的話 → 你要做的事）見 `references/templates.md`。
 
