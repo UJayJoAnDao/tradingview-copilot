@@ -1,6 +1,6 @@
 ---
 name: tradingview-copilot
-description: 不用任何 LLM API Key，直接操作使用者瀏覽器裡已開啟的 TradingView 圖表：毫秒讀取 K 線與指標、在本機算出支撐壓力／ATR／EMA／RSI／SMC（BOS、CHoCH、FVG、訂單塊），並把支撐壓力區、水平線、趨勢線、斐波那契、多空盈虧比倉位框直接畫在圖上，再用繁體中文給出交易計畫。當使用者說「看盤」「分析這張圖」「幫我畫支撐壓力」「標出 SMC」「畫斐波那契」「規劃多單／空單」「清掉 AI 畫的線」「開盤前檢查」，或提到 TradingView 圖表分析、畫線時使用。也用於撰寫 Pine Script v6（見 references/pine-v6.md）。
+description: 不用任何 LLM API Key，直接操作使用者瀏覽器裡已開啟的 TradingView 圖表：毫秒讀取 K 線與指標、在本機算出趨勢濾網／Donchian／支撐壓力／ATR／EMA／RSI、無未來函數的 W 底／M 頂／三角收斂座標與結構停損，並把頸線、趨勢線、支撐壓力區、停損線、多空盈虧比倉位框直接畫在圖上，再用繁體中文給出有回測依據的交易計畫。當使用者說「看盤」「分析這張圖」「幫我畫支撐壓力」「標出 SMC」「畫斐波那契」「規劃多單／空單」「清掉 AI 畫的線」「開盤前檢查」，或提到 TradingView 圖表分析、畫線時使用。也用於撰寫 Pine Script v6（見 references/pine-v6.md）。
 ---
 
 # TradingView Copilot（免 API 版）
@@ -25,8 +25,9 @@ description: 不用任何 LLM API Key，直接操作使用者瀏覽器裡已開�
    ```js
    await TVC.analyze(300, 1000)
    ```
-   - 先往左補載歷史到至少 1000 根（TradingView 預設只載入約 300 根，約 0.2 秒、不會移動畫面），再算 levels／smc。
-   - 第 1 個參數＝支撐壓力與 SMC 用的「近期分析窗」（預設 300 根；太長會混進過時價位，短時框可用 300～500）。
+   - 先往左補載歷史到至少 1000 根（TradingView 預設只載入約 300 根，約 0.2 秒、不會移動畫面），再算 edge／levels／structure／patterns。
+   - 第 1 個參數＝支撐壓力、結構與型態回報用的「近期分析窗」（預設 300 根；型態偵測本身用全部已載入 K 線，只回報近 n 根內形成的）。
+   - 預設**不含** FVG／訂單塊（回測無優勢）。使用者明確要看 SMC 才另外呼叫 `TVC.smc()`。
    - 第 2 個參數＝補載歷史根數。EMA／RSI 用全部已載入的 K 線計算；`ema200.reliable` 為 `false`（資料不足 600 根）時要在報告註明「EMA200 僅供參考」。
    - 需要原始 K 線才用 `TVC.bars(n)`，別把幾百根全部印出來——只取需要的欄位或最後幾根。
 4. **分析**：依下方「分析守則」整理結論。所有價位與時間戳**只能**來自步驟 3 的回傳值，禁止心算或猜。
@@ -38,22 +39,30 @@ description: 不用任何 LLM API Key，直接操作使用者瀏覽器裡已開�
 
 | 呼叫 | 說明 |
 |---|---|
-| `await TVC.analyze(n=300, history=1000)` | 補載歷史 → 回傳 `{info, load, edge, levels, smc, studies}`，分析一律用這個 |
-| `TVC.edge()` | 有實證支持的趨勢／動能＋執行摩擦狀態：`trendBias`、`aboveSma{50,100,200}`、`momentumPct{ret20,ret60}`、`donchian20/55`、`friction{riskDistPct,spotCostR,perpCostR,highFriction}`、`session{nyTime,bucket,volNote}`、`execution{stop15Atr,breakeven1R,target3R,chandelier2Atr,byTimeframe}` |
+| `await TVC.analyze(n=300, history=1000)` | 補載歷史 → 回傳 `{info, load, edge, levels, structure, patterns, studies}`，分析一律用這個 |
+| `TVC.edge({costBps?})` | 趨勢／動能＋摩擦＋出場：`trendBias`、`aboveSma{50,100,200}`、`momentumPct{ret20,ret60}`、`donchian20/55`、`friction{market,costBps,costR,highFriction,…}`、`session`（日內時框才有，日線以上為 `null`）、`execution{stop15Atr,breakeven1R,target3R,structStop,existingTrendTrail2Atr,byTimeframe}` |
+| `TVC.patterns(n=300, {maxAgeBars:60})` | 無未來函數的 ATR ZigZag（2×ATR）型態座標：`wm[]`（W 底／M 頂）、`triangles[]`（只列等待突破中的，或 60 根內已觸發的）、`swings[]`（已確認擺盪點）、`structStop{long,short}`、`lastBarForming` |
+| `TVC.structure(n=300)` | `marketBias`、`lastBreak`、`trendBos[]`（目前這段趨勢裡的順勢 BOS） |
 | `await TVC.ensureBars(n)` | 往左補載到至少 n 根（到最早資料為止），回傳 `{before, loaded, endOfData}` |
 | `TVC.info()` | 商品、時框、已載入 K 線數與起始日期、可視時間範圍、目前 AI 繪圖數 |
 | `TVC.bars(n=300)` | 最近 n 根 `{time,open,high,low,close,volume}`（time 為 Unix 秒） |
 | `TVC.studies()` | 圖上指標名稱與最新一根的數值 |
 | `TVC.levels(n=300)` | `lastClose, lastBarTime, coverage, atr14, ema20/50/200 {value, reliable}, rsi14, supports[], resistances[], swing{high,low,impulse}, recentSwingHighs/Lows` |
-| `TVC.smc(n=300)` | `coverage, marketBias, structureBreaks[](BOS/CHoCH), unmitigatedFvgs[], orderBlocks[]` |
+| `TVC.smc(n=300)` | 完整 SMC：`structureBreaks[](BOS/CHoCH), unmitigatedFvgs[], orderBlocks[]`。回測無優勢，**使用者指定才呼叫** |
 | `await TVC.draw(items)` | 批次畫圖，回傳 `{drawn, created[], errors[]}` |
 | `await TVC.clearAi()` | **只**清除 TVC 在目前商品畫的圖，不碰使用者自己的繪圖 |
 | `TVC.listAi()` | TVC 畫過的圖 |
 | `await TVC.setSymbol('BINANCE:ETHUSDT')` | 切換商品並等 K 線載入 |
 | `await TVC.setResolution('60')` | 切換時框（`1`,`5`,`15`,`60`,`240`,`1D`,`1W`…） |
 
-`coverage` 說明實際用了哪些資料：`analysisBars／analysisFrom～analysisTo`（支撐壓力、SMC 結構）、
-`indicatorBars／indicatorFrom`（EMA、RSI）、`fvgAndObBars／fvgAndObFrom`（FVG 與訂單塊只看最近 120 根）。
+`coverage` 說明實際用了哪些資料：`analysisBars／analysisFrom～analysisTo`（支撐壓力、結構）、
+`indicatorBars／indicatorFrom`（EMA、RSI）、`detectBars／reportFrom`（型態偵測與回報範圍）。
+
+`patterns` 每個型態：
+- `wm[]`：`type`（double_bottom／double_top）、`status`（triggered＝已收盤突破頸線；pending＝型態成立、等突破）、`points[3]`（第一底、頸線點、第二底的時間與價格）、`neckline{price,startTime,endTime}`、`trigger{time,close,barsAgo,unconfirmed}`、`structStop`、`entryRef`、`target1to2`、`measuredMove`（教科書目標，回測最差）。
+- `triangles[]`：`upper`／`lower`（各自的 `startTime,startPrice,endTime,endPrice`，直接拿去畫 `trend_line`）、`breakoutLevel{long,short}`、`trigger`、`structStop`。
+- `trigger.unconfirmed === true`：觸發在還沒收盤的最後一根，**要等收盤確認**，不能說已突破。
+- `structStop.long/short`：最近確認擺盪點外 0.25×ATR；`valid` 為 false（離現價 <0.3 或 >6 ATR）就不要用它當 4H 停損。
 
 `supports[]` / `resistances[]` 每筆：`zoneLow, zoneHigh, midPrice, touches, strength, firstTouchTime, lastTouchTime, distanceAtr`。
 `touches` 越多、`strength` 越高越重要；`distanceAtr` 是離現價幾個 ATR。
@@ -70,6 +79,9 @@ description: 不用任何 LLM API Key，直接操作使用者瀏覽器裡已開�
 ```
 
 - 區間起點用該價位的 `firstTouchTime`（或結構形成的時間），終點省略讓它延伸到最新 K 棒。
+- 型態一律用 `patterns` 的座標：頸線＝`trend_line` 從 `neckline.startTime` 到 `neckline.endTime`（兩端同價）；三角收斂＝`upper`、`lower` 兩條 `trend_line`。不要自己目測連線。
+- `text` 標籤會從錨點往右延伸：價格放在極值外約 0.8～1.8×ATR（頂在上、底在下），才不會蓋住 K 棒；錨點時間離最新 K 棒少於約 40 根時，改用 `TVC.bars(45)[0].time` 當錨點並在文字結尾加「→」，否則長標籤會被右緣截斷。
+- 畫面跑到舊區段時（例如剛切時框），先捲回最新 K 棒再畫：`TradingViewApi._chartWidgetCollection.activeChartWidget._value.model().timeScale().scrollToRealtime()`。
 - 配色：支撐／需求／多 `#089981`；壓力／供給／空 `#F23645`；中性關鍵位、趨勢線 `#2962FF` 或 `#F59E0B`。
 - 標籤用繁體中文、要短（例：「壓力 57.3k–59.1k（4 次觸及）」）。
 - 一次畫 3～8 個重點就好，不要把所有區間都畫上去。
@@ -81,21 +93,24 @@ description: 不用任何 LLM API Key，直接操作使用者瀏覽器裡已開�
 - 報告開頭用一行交代**資料範圍**（取自 `coverage`），例：
   「資料：BINANCE:BTCUSDT 日線，支撐壓力與結構看近 300 根（2026-02-12～2026-12-08），均線用 1000 根計算。」
 - 交易觀點必須條列：
-  1. 趨勢與動能（**先看 `edge`**：`trendBias`、20／60 根動能、Donchian 通道位置與最近突破），再補均線排列、HH/HL 或 LH/LL、SMC bias。
+  1. 趨勢與動能（**先看 `edge`**：`trendBias`、20／60 根動能、Donchian 通道位置與最近突破），再補均線排列、`structure` 的順勢 BOS、`patterns` 的已觸發／待觸發型態。
      `edge()` 算的是**目前時框**；分析 4H／1H 時要另外取日線方向：`await TVC.setResolution('1D')` → `TVC.edge()` → 切回原時框（算在切換次數限制內）。
   2. 關鍵支撐與壓力價位
   3. 進場／停損／停利與盈虧比；**盤面沒有高勝率機會就直說「目前無明確設定」**，並說明在等什麼條件
   4. **觀點失效價位（Invalidation）**
 - 盈虧比至少 1:2。出場依時框選（對應 `edge().execution.byTimeframe`，回測三段期間都較好的做法）：
-  - **1D**：`1.5×ATR` 停損＋達 `+1R` 移到保本、看 `3R`，或 `2×ATR` 吊燈移動停損。
-  - **4H**：結構停損（型態極值外 `0.25×ATR`）＋ 1:2 停利。
+  - **1D**：新單 `stop15Atr` 停損＋達 `+1R` 移到保本、看 `3R`，或 `2×ATR` 吊燈移動停損。
+  - **4H**：`structStop`（型態或擺盪點外 `0.25×ATR`）＋ 1:2 停利；只在來回 ≤10bp（永續或掛單）成本下評估過。
+  - 已經有倉位才用 `existingTrendTrail2Atr` 當移動停損參考，不要拿來當新單的初始停損。
   - 不要用教科書「量度目標」一次全出（回測最差）。
 - 進場時機：
   - **W底／M頂**用**收盤確認突破頸線**、次根進場；不要等回測頸線掛限價（成交的多半是失敗的突破），也不要晚一根。
   - **波段多單**用「突破前一個擺盪高點」，不要「買更高低點」（4H、1D 三段期間都較好；空單沒有一致結果）。
   - **斐波那契**價位只當觀察區：和假價位 0.45／0.70 表現相同。
 - 報告必須檢查 `edge().friction` 與 `edge().session`：
-  - `friction.highFriction === true`（`spotCostR > 0.12R`，例如 1H）：明確警示摩擦過高、不建議直接開單。
+  - `friction` 依市場算成本：加密現貨 25bp、永續 10bp、美股／ETF 10bp（`friction.market`）。使用者有實際費率就用 `TVC.edge({ costBps })` 覆寫。
+  - `friction.highFriction === true`（`costR > 0.12R`，例如加密 1H）：明確警示摩擦過高、不建議直接開單。
+  - `session` 只在日內時框（1H／4H）回傳，用的是**現在**的紐約時間；日線以上是 `null`，不要談時段。
   - **時段沒有穩定的方向優勢**：2023–24 最好的時段到 2025–26 不延續。時段只用來控制部位與成本。週末與低波動時 ATR 小、停損窄，成本吃掉更多 R，1H／4H 週末突破要降級。
 - 主要進場設定要標**證據等級**（強／中／弱／無，依下節），例：「設定：日線順勢突破 Donchian20（證據：中）」。
 - 結尾提醒風險管理，不做獲利保證；這不是投資建議。

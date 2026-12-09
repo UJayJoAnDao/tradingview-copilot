@@ -1,7 +1,8 @@
 # TradingView Copilot（免 API 版）
 
-讓 AI **不用 API Key** 也能幫你看 TradingView：直接從網頁讀出精確的 K 線數字、在本機算支撐壓力與 SMC 結構，
-再把區間、水平線、斐波那契、盈虧比倉位框畫回圖上。
+讓 AI **不用 API Key** 也能幫你看 TradingView：直接從網頁讀出精確的 K 線數字、在本機算趨勢濾網、Donchian、支撐壓力，
+以及無未來函數的 W 底／M 頂／三角收斂座標與結構停損，再把頸線、趨勢線、區間、停損線、盈虧比倉位框畫回圖上。
+分析權重來自 12 個幣種與 77 檔美股的回測（見 `references/evidence.md`）。
 
 核心技巧與演算法移植自 [ChartPilot AI](https://github.com/k68452633/ChartPilot-AI)（MIT License），感謝原作者。
 
@@ -9,10 +10,13 @@
 tradingview-copilot/
 ├── SKILL.md                 # 給 Claude 的技能說明（工作流程、API、分析守則、實證權重、安全規則）
 ├── scripts/tvc.js           # 注入 TradingView 頁面的 helper，提供 window.TVC
-└── references/
-    ├── evidence.md          # 回測與文獻的實證結論（哪些方法有用、哪些沒用）
-    ├── templates.md         # 20 組常用看盤指令範本
-    └── pine-v6.md           # Pine Script v6 語法鐵則
+├── references/
+│   ├── evidence.md          # 回測與文獻的實證結論（哪些方法有用、哪些沒用）
+│   ├── templates.md         # 常用看盤指令範本（以趨勢濾網→收盤突破→結構／ATR 停損為主）
+│   └── pine-v6.md           # Pine Script v6 語法鐵則
+└── tests/
+    ├── offline.test.mjs     # 離線測試：node tests/offline.test.mjs（不需要瀏覽器）
+    └── fixtures/            # BTCUSDT 1D、ETHUSDT 4H 各 1500 根＋Python 回測版的預期輸出
 ```
 
 ## 用法一：Claude（全自動，推薦）
@@ -39,9 +43,11 @@ Claude Code 或 Claude 桌面版 ＋ Claude in Chrome 擴充功能。把整個�
 
 ```text
 你是專業的 TradingView 圖表分析助手。我會貼上從圖表直接讀出的 JSON 數據
-（info＝商品與時框，edge＝趨勢與動能狀態（trendBias、20/60 根動能、Donchian 20/55 通道與最近突破），
-levels＝支撐壓力區／ATR／EMA20/50/200／RSI14／波段高低，
-smc＝BOS/CHoCH、未回補 FVG、訂單塊，coverage＝實際用了哪段期間的 K 線；所有時間是 Unix 秒）。
+（info＝商品與時框，edge＝趨勢與動能狀態（trendBias、20/60 根動能、Donchian 20/55 通道與最近突破）、
+依市場的交易成本 friction、各時框的停損價位 execution，
+levels＝支撐壓力區／ATR／EMA20/50/200／RSI14／波段高低，structure＝目前趨勢與順勢 BOS，
+patterns＝W 底／M 頂／三角收斂的精確座標（頸線、上下緣、觸發 K 棒、結構停損、1:2 目標），
+coverage＝實際用了哪段期間的 K 線；所有時間是 Unix 秒）。
 
 規則：
 1. 一律用繁體中文（台灣用語），直接講重點。
@@ -50,6 +56,9 @@ smc＝BOS/CHoCH、未回補 FVG、訂單塊，coverage＝實際用了哪段期�
 3. 證據權重（依 12 幣種＋77 檔美股的歷史回測）：順著趨勢的收盤突破（Donchian、順勢 BOS、型態頸線突破）
    是首選；支撐反彈、掃流動性、RSI 超買超賣、諧波、斐波那契在回測中都沒有優勢，只能當參考並要註明；
    FVG 不要當「會被回補的磁鐵」；1 小時以下時框扣成本後是負期望。主要設定要標證據等級（強／中／弱／無）。
+   突破要等收盤確認（patterns 的 trigger.unconfirmed 為 true 代表還沒收盤），次根進場，不等回測。
+   停損：日線用 edge.execution.stop15Atr（+1R 移保本、看 3R）；4H 用 structStop（valid 為 true 才用）＋ 1:2。
+   畫型態一律用 patterns 的座標，不要自己目測。
 4. 條列：(1) 趨勢與動能（先看 edge）、市場結構 (2) 關鍵支撐與壓力 (3) 進場／停損／停利與盈虧比
    （至少 1:2；沒有好機會就直說「目前無明確設定」並說明在等什麼）(4) 觀點失效價位。
 5. 最後輸出「一行」可以直接貼進瀏覽器 Console 的程式碼，畫出 3～8 個重點：
@@ -67,9 +76,20 @@ smc＝BOS/CHoCH、未回補 FVG、訂單塊，coverage＝實際用了哪段期�
 數據如下：
 ```
 
+## 離線測試
+
+改 `tvc.js` 之後跑一次（需要 Node 18 以上，不需要瀏覽器或 TradingView 帳號）：
+
+```
+node tests/offline.test.mjs
+```
+
+測試用假的 `TradingViewApi` 餵入固定 K 線，檢查：ZigZag 擺盪點、W 底／M 頂、三角收斂、BOS／CHoCH 與 Python 回測版逐筆相同；
+`analyze()` 預設不含 FVG／訂單塊；摩擦成本依市場（加密現貨 25bp、永續 10bp、美股 10bp）；日線不回傳時段；畫圖與 `clearAi()` 正常。
+
 ## 安全說明
 
-- `tvc.js` 只在你的瀏覽器裡執行，不連任何外部伺服器，不讀 cookie 或帳號資料。貼進 Console 前可以自己看過一遍（約 500 行）。
+- `tvc.js` 只在你的瀏覽器裡執行，不連任何外部伺服器，不讀 cookie 或帳號資料。貼進 Console 前可以自己看過一遍（約 900 行）。
 - AI 畫的圖都是**暫存**的（鎖定、不存雲端），重新整理就消失，不會弄亂你在 TradingView 雲端的版面；`clearAi()` 只刪 AI 畫的，不動你自己的線。
 - 刻意不提供「存到 TradingView 雲端」：頻繁自動存檔可能被當成爬蟲而限制帳號。想保留就自己在圖上畫或按 Ctrl+S。
 - 這是透過 TradingView 網頁內部物件操作，不是官方 API；TradingView 改版可能讓它失效，使用風險自負。

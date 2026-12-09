@@ -8,14 +8,17 @@
  *   src/content/page-bridge.js、src/lib/quant.js
  *
  * 使用方式：把整份檔案內容貼進頁面執行一次（重複執行安全），之後呼叫：
- *   await TVC.analyze(n, history)    補足歷史後一次回傳 info／edge／levels／smc／studies（建議用這個）
- *   TVC.edge()                       有實證支持的趨勢／動能狀態（趨勢方向、20/60 根動能、Donchian 20/55）
+ *   await TVC.analyze(n, history)    補足歷史後一次回傳 info／edge／levels／structure／patterns／studies（建議用這個）
+ *   TVC.edge({costBps?})             趨勢／動能、依市場的摩擦閘門、日內時段、各時框出場價位
+ *   TVC.patterns(n)                  因果 ATR ZigZag：W 底／M 頂、三角收斂、確認擺盪點、結構停損（精確畫圖座標）
+ *   TVC.detectPatterns(bars)         同上的純函式版（離線測試用）
  *   await TVC.ensureBars(n)          往左補載歷史 K 線到至少 n 根（不移動畫面）
  *   TVC.info()                       商品／時框／K 線數
  *   TVC.bars(n)                      最近 n 根 K 線 [{time,open,high,low,close,volume}]
  *   TVC.studies()                    圖上指標與最新數值
  *   TVC.levels(n)                    支撐壓力區（近 n 根）、ATR、EMA20/50/200 與 RSI14（全部已載入 K 線）
- *   TVC.smc(n)                       BOS/CHoCH、未回補 FVG、訂單塊
+ *   TVC.structure(n)                 目前趨勢與順勢 BOS（不含 FVG／訂單塊）
+ *   TVC.smc(n)                       完整 SMC：BOS/CHoCH、未回補 FVG、訂單塊（回測無優勢，使用者指定才用）
  *   await TVC.draw([...items])       批次畫圖（暫存、鎖定、不存雲端）
  *   await TVC.clearAi()              只清除 TVC 畫的圖
  *   TVC.listAi()                     目前 TVC 畫的圖
@@ -271,15 +274,12 @@
     };
   }
 
-  function smc(n = 300) {
-    const bs = bars(n);
-    if (bs.length < 20) throw new Error('K 線不足 20 根，無法做 SMC 分析。');
-    const atr = calcAtr(bs, 14);
-    const last = bs[bs.length - 1];
+  // 結構突破（BOS／CHoCH）。2-2 碎形擺盪點要到右邊 2 根收完才算確認（無未來函數，與 ta-backtest signals.py 相同）
+  function calcBreaks(bs) {
     const { highs, lows } = pivots(bs, 2, 2);
     let trend = 'neutral';
     const breaks = [];
-    let sh = highs[0] || null, sl = lows[0] || null, hp = 0, lp = 0;
+    let sh = null, sl = null, hp = 0, lp = 0;
     const broken = new Set();
     for (let i = 3; i < bs.length; i++) {
       while (hp < highs.length && highs[hp].index <= i - 2) sh = highs[hp++];
@@ -296,6 +296,39 @@
         trend = 'bearish';
       }
     }
+    return { trend, breaks };
+  }
+
+  /** 預設分析用的精簡結構：只回傳「目前這段趨勢」裡的順勢 BOS，不含 FVG／訂單塊（回測無優勢） */
+  function structure(n = 300) {
+    const bs = bars(n);
+    if (bs.length < 20) throw new Error('K 線不足 20 根，無法判斷結構。');
+    const { trend, breaks } = calcBreaks(bs);
+    const bull = (k) => k.endsWith('BULLISH');
+    const last = breaks[breaks.length - 1] || null;
+    let trendBos = [];
+    if (trend !== 'neutral') {
+      const up = trend === 'bullish';
+      let s = breaks.length;
+      while (s > 0 && bull(breaks[s - 1].kind) === up) s--;
+      trendBos = breaks.slice(s).filter((b) => b.kind.startsWith('BOS')).slice(-3);
+    }
+    return {
+      coverage: { analysisBars: bs.length, analysisFrom: isoDate(bs[0].time), analysisTo: isoDate(bs[bs.length - 1].time) },
+      marketBias: trend,
+      lastBreak: last,          // 若是 CHoCH＝結構剛翻轉；回測中 CHoCH 抄底摸頭沒有優勢
+      trendBos,                 // 目前這段趨勢裡的順勢 BOS（最多 3 個）
+      note: '只含順勢 BOS；FVG／訂單塊回測無優勢，使用者指定要看才呼叫 TVC.smc()',
+    };
+  }
+
+  /** 完整 SMC（含 FVG、訂單塊）。回測無優勢，只在使用者明確要求時呼叫 */
+  function smc(n = 300) {
+    const bs = bars(n);
+    if (bs.length < 20) throw new Error('K 線不足 20 根，無法做 SMC 分析。');
+    const atr = calcAtr(bs, 14);
+    const last = bs[bs.length - 1];
+    const { trend, breaks } = calcBreaks(bs);
     const minGap = atr > 0 ? atr * 0.12 : 0;
     const start = Math.max(2, bs.length - 120);
     const fvgs = [];
@@ -333,6 +366,192 @@
       },
       marketBias: trend, lastClose: roundPrice(last.close), lastBarTime: last.time, atr14: roundPrice(atr),
       structureBreaks: breaks.slice(-5), unmitigatedFvgs: fvgs.slice(-6), orderBlocks: obs.slice(-4),
+      evidence: 'FVG 回補率＝同距離隨機價位、訂單塊回測為負：只當描述，不當進場或目標依據',
+    };
+  }
+
+  // ── 因果型態座標（移植自 ta-backtest：indicators.zigzag、patterns.classic_patterns）──
+  // 只用已發生的 K 線：擺盪點在「反向走了 2×ATR 的那根」才算確認；型態觸發＝收盤突破頸線／趨勢線。
+  const resSec = (res) => {
+    const r = String(res || '').trim().toUpperCase();
+    if (/^\d+$/.test(r)) return Number(r) * 60;
+    const m = /^(\d*)([SHDWM])$/.exec(r);
+    return m ? Number(m[1] || 1) * { S: 1, H: 3600, D: 86400, W: 604800, M: 2592000 }[m[2]] : null;
+  };
+  const isIntraday = (res) => { const s = resSec(res); return s != null && s < 86400; };
+  const r2 = (v) => (Number.isFinite(v) ? Number(v.toFixed(2)) : null);
+
+  // 每根的 ATR14（前 14 根真實波幅的簡單平均；第一根用 high-low），與 ta-backtest indicators.atr 相同
+  function atrSeries(bs, p = 14) {
+    const n = bs.length, out = new Array(n).fill(NaN);
+    let s = 0;
+    const tr = bs.map((b, i) => {
+      const pc = i ? bs[i - 1].close : b.close;
+      return Math.max(b.high - b.low, Math.abs(b.high - pc), Math.abs(b.low - pc));
+    });
+    for (let i = 0; i < n; i++) {
+      s += tr[i];
+      if (i >= p) s -= tr[i - p];
+      if (i >= p - 1) out[i] = s / p;
+    }
+    return out;
+  }
+
+  // ATR ZigZag：價格從極值反向走 mult×ATR 才確認該極值。回傳 [{i, price, kind(+1 高／-1 低), confirm}]
+  function zigzag(bs, a, mult = 2.0) {
+    const n = bs.length;
+    const s = a.findIndex((v) => Number.isFinite(v));
+    if (s < 0) return [];
+    const piv = [];
+    let trend = 0, hi = s, lo = s;
+    for (let i = s; i < n; i++) {
+      const thr = mult * a[i];
+      if (!Number.isFinite(thr)) continue;
+      const h = bs[i].high, l = bs[i].low;
+      if (trend === 0) {
+        if (h > bs[hi].high) hi = i;
+        if (l < bs[lo].low) lo = i;
+        if (h - bs[lo].low >= thr && lo < i) { piv.push({ i: lo, price: bs[lo].low, kind: -1, confirm: i }); trend = 1; hi = i; }
+        else if (bs[hi].high - l >= thr && hi < i) { piv.push({ i: hi, price: bs[hi].high, kind: 1, confirm: i }); trend = -1; lo = i; }
+      } else if (trend === 1) {
+        if (h >= bs[hi].high) hi = i;
+        else if (bs[hi].high - l >= thr) { piv.push({ i: hi, price: bs[hi].high, kind: 1, confirm: i }); trend = -1; lo = i; }
+      } else {
+        if (l <= bs[lo].low) lo = i;
+        else if (h - bs[lo].low >= thr) { piv.push({ i: lo, price: bs[lo].low, kind: -1, confirm: i }); trend = 1; hi = i; }
+      }
+    }
+    return piv;
+  }
+
+  /**
+   * 純函式：輸入 K 線陣列，回傳 W 底／M 頂、三角收斂、確認擺盪點、目前的結構停損。
+   * 參數與 ta-backtest 回測相同：zigzag 2×ATR、兩底（頂）差 ≤ 0.75×ATR、確認後 60 根內收盤突破、停損緩衝 0.25×ATR。
+   * opts.forming＝最後一根還沒收盤（觸發在這根就標 unconfirmed，要等收盤確認）。
+   */
+  function detectPatterns(bs, opts = {}) {
+    const zzMult = opts.zigzagAtr ?? 2.0, tolAtr = opts.tolAtr ?? 0.75, maxWait = opts.maxWait ?? 60, buf = opts.bufferAtr ?? 0.25;
+    const n = bs.length;
+    const a = atrSeries(bs, 14);
+    const piv = zigzag(bs, a, zzMult);
+    const c = bs.map((b) => b.close);
+    const T = (i) => bs[i].time, P = roundPrice;
+    const firstBeyond = (start, end, lvl, above) => {
+      for (let k = start; k < Math.min(end, n); k++) { const L = lvl(k); if (above ? c[k] > L : c[k] < L) return k; }
+      return null;
+    };
+    const extC = (s, e, f) => { let m = f === 'min' ? Infinity : -Infinity; for (let k = s; k <= e; k++) m = Math[f](m, c[k]); return m; };
+    const trig = (k) => (k == null ? null : { time: T(k), close: P(c[k]), barsAgo: n - 1 - k, unconfirmed: !!opts.forming && k === n - 1 });
+    const wm = [], tri = [], events = [];
+    for (let j = 2; j < piv.length; j++) {
+      const p0 = piv[j - 2], p1 = piv[j - 1], p2 = piv[j];
+      const t0 = p2.confirm + 1;
+      const tol = tolAtr * a[p2.i];
+      if (Math.abs(p2.price - p0.price) <= tol) {
+        const long = p2.kind === -1, sd = long ? 1 : -1;
+        const neck = p1.price;
+        const ext = long ? Math.min(p0.price, p2.price) : Math.max(p0.price, p2.price);
+        const k = firstBeyond(t0, t0 + maxWait, () => neck, long);
+        const e = k ?? n - 1;
+        const intact = t0 > e || (long ? extC(t0, e, 'min') >= ext - tol : extC(t0, e, 'max') <= ext + tol);
+        const status = k != null ? (intact ? 'triggered' : 'invalidated') : t0 + maxWait > n ? (intact ? 'pending' : 'invalidated') : 'expired';
+        if (status === 'triggered') events.push({ type: 'DoubleTopBottom', k, side: sd });
+        const ak = a[e], ref = k != null ? c[k] : neck, stop = ext - sd * buf * ak, risk = sd * (ref - stop);
+        wm.push({
+          type: long ? 'double_bottom' : 'double_top', side: long ? 'long' : 'short', status,
+          points: [p0, p1, p2].map((p) => ({ time: T(p.i), price: P(p.price) })),   // 第一底(頂)、頸線點、第二底(頂)
+          patternConfirmTime: T(p2.confirm),
+          neckline: { price: P(neck), startTime: T(p1.i), endTime: T(e) },
+          trigger: trig(k),
+          structStop: P(stop),                                  // 型態極值外 0.25×ATR
+          entryRef: P(ref),                                     // 已觸發＝觸發收盤；未觸發＝頸線
+          target1to2: P(ref + sd * 2 * risk), riskAtr: r2(risk / ak),
+          measuredMove: P(2 * neck - ext),                      // 教科書量度目標：回測最差，只當參考
+        });
+      }
+      if (j >= 3) {
+        const Q = piv.slice(j - 3, j + 1);
+        const hs = Q.filter((p) => p.kind === 1), ls = Q.filter((p) => p.kind === -1);
+        if (hs.length === 2 && ls.length === 2) {
+          const tolf = 0.3 * a[p2.i];
+          if (hs[1].price <= hs[0].price + tolf && ls[1].price >= ls[0].price - tolf
+              && (hs[0].price - ls[0].price) > (hs[1].price - ls[1].price) * 1.15) {
+            const su = (hs[1].price - hs[0].price) / (hs[1].i - hs[0].i);
+            const sl = (ls[1].price - ls[0].price) / (ls[1].i - ls[0].i);
+            const up = (kk) => hs[1].price + su * (kk - hs[1].i);
+            const lo = (kk) => ls[1].price + sl * (kk - ls[1].i);
+            let k = null, sd = 0, apex = false;
+            for (let kk = t0; kk < Math.min(t0 + maxWait, n); kk++) {
+              if (up(kk) <= lo(kk)) { apex = true; break; }
+              if (c[kk] > up(kk)) { k = kk; sd = 1; break; }
+              if (c[kk] < lo(kk)) { k = kk; sd = -1; break; }
+            }
+            const status = k != null ? 'triggered' : (apex || t0 + maxWait <= n) ? 'expired' : 'pending';
+            if (status === 'triggered') events.push({ type: 'Triangle', k, side: sd });
+            const e = k ?? n - 1, ak = a[e];
+            const sLong = ls[1].price - buf * ak, sShort = hs[1].price + buf * ak;
+            tri.push({
+              type: 'triangle', status, side: sd > 0 ? 'long' : sd < 0 ? 'short' : null,
+              upper: { startTime: T(hs[0].i), startPrice: P(hs[0].price), endTime: T(e), endPrice: P(up(e)) },
+              lower: { startTime: T(ls[0].i), startPrice: P(ls[0].price), endTime: T(e), endPrice: P(lo(e)) },
+              patternConfirmTime: T(p2.confirm),
+              trigger: trig(k),
+              breakoutLevel: { long: P(up(e)), short: P(lo(e)) },  // 未觸發時＝目前上下緣，收盤突破才算
+              structStop: sd > 0 ? P(sLong) : sd < 0 ? P(sShort) : { long: P(sLong), short: P(sShort) },
+            });
+          }
+        }
+      }
+    }
+    // 目前的結構停損（4H 規則）：最近一個已確認的擺盪低點（多）／高點（空）外 0.25×ATR，1:2 目標
+    const aL = a[n - 1], cL = c[n - 1];
+    const lastPiv = (kind) => { for (let q = piv.length - 1; q >= 0; q--) if (piv[q].kind === kind) return piv[q]; return null; };
+    const mk = (p, sd) => {
+      if (!p || !(aL > 0)) return null;
+      const stop = p.price - sd * buf * aL, dist = sd * (cL - stop);
+      return { pivotTime: T(p.i), pivotPrice: P(p.price), stop: P(stop), distAtr: r2(dist / aL),
+        valid: dist >= 0.3 * aL && dist <= 6 * aL, target1to2: P(cL + sd * 2 * dist) };
+    };
+    return {
+      atr14: P(aL), zigzag: piv, events, wm, triangles: tri,
+      swings: piv.slice(-6).map((p) => ({ kind: p.kind > 0 ? 'high' : 'low', time: T(p.i), price: P(p.price), confirmTime: T(p.confirm) })),
+      structStop: { long: mk(lastPiv(-1), 1), short: mk(lastPiv(1), -1) },
+    };
+  }
+
+  /**
+   * 圖上用的型態座標：W 底／M 頂、三角收斂（只列等待突破中的，或 maxAgeBars 根內已觸發的）、最近確認擺盪點、結構停損。
+   * 偵測用全部已載入 K 線（ZigZag 較穩），只回傳近 n 根內形成的型態。
+   * opts.maxAgeBars：已觸發型態最多回報到幾根前（預設 60＝回測的最長持有根數，更舊的對現在的交易沒有意義）。
+   */
+  function patterns(n = 300, opts = {}) {
+    const maxAge = Number.isFinite(Number(opts.maxAgeBars)) ? Number(opts.maxAgeBars) : 60;
+    const all = bars(5000);
+    if (all.length < 60) throw new Error('K 線不足 60 根，無法偵測型態。');
+    const sec = resSec(chart().resolution());
+    const last = all[all.length - 1];
+    const forming = sec != null && last.time + sec > Date.now() / 1000;
+    const r = detectPatterns(all, { forming });
+    const cutoff = all[Math.max(0, all.length - Math.max(20, Number(n) || 300))].time;
+    const live = (p) => p.patternConfirmTime >= cutoff
+      && (p.status === 'pending' || (p.status === 'triggered' && p.trigger.barsAgo <= maxAge));
+    const seen = new Set();
+    const tri = r.triangles.filter(live).filter((t) => {
+      const key = t.trigger ? `${t.trigger.time}|${t.side}` : 'pending';
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+    return {
+      symbol: symbolKey(), resolution: chart().resolution(), lastClose: roundPrice(last.close), lastBarTime: last.time,
+      lastBarForming: forming, atr14: r.atr14,
+      coverage: { detectBars: all.length, detectFrom: isoDate(all[0].time), reportFrom: isoDate(cutoff), maxAgeBars: maxAge },
+      wm: r.wm.filter(live).slice(-3),
+      triangles: tri.slice(-2),
+      swings: r.swings,
+      structStop: r.structStop,
+      rules: 'W/M、三角收斂：收盤突破頸線／趨勢線才算觸發、次根開盤進場、不等回測；trigger.unconfirmed＝最後一根尚未收盤。'
+        + '停損：1D 用 1.5×ATR（+1R 移保本看 3R）或 2×ATR 吊燈；4H 用 structStop（0.3～6 ATR 內才有效）＋ 1:2。measuredMove 回測最差。',
     };
   }
 
@@ -497,7 +716,31 @@
   }
 
   /**
-   * 依 America/New_York 時鐘（自動跟隨美東夏令時間）分類交易時段。
+   * 判斷市場與來回成本（bps）。加密現貨 25、永續 10（TradingView 代號 .P 或 type=swap）、美股／ETF 10。
+   * 其他市場預設 10，請用 TVC.edge({ costBps }) 依實際費率覆寫。
+   */
+  const CRYPTO_EX = /^(BINANCE|BINANCEUS|BYBIT|OKX|OKEX|COINBASE|BITGET|KRAKEN|BITSTAMP|BITFINEX|KUCOIN|GATEIO|GATE|HTX|HUOBI|MEXC|BINGX|DERIBIT|BITMEX|CRYPTO|CRYPTOCAP|UPBIT|BITHUMB|POLONIEX|GEMINI|PHEMEX|WOONETWORK|BLOFIN|PIONEX|PYTH|COINEX|LBANK|WHITEBIT|BITVAVO|BTSE)$/;
+  function marketInfo() {
+    let si = null;
+    try { si = widget().model().mainSeries().symbolInfo(); } catch (_) {}
+    const full = symbolKey();
+    const ex = String(si?.exchange || si?.listed_exchange || (full.includes(':') ? full.split(':')[0] : '')).toUpperCase();
+    const type = String(si?.type || '').toLowerCase();
+    const specs = (Array.isArray(si?.typespecs) ? si.typespecs : []).map((x) => String(x).toLowerCase());
+    const tk = tickerOf(full);
+    const crypto = type === 'crypto' || specs.includes('crypto') || CRYPTO_EX.test(ex);
+    if (crypto) {
+      const perp = /\.P$/.test(tk) || /PERP/.test(tk) || type === 'swap' || specs.includes('perpetual') || specs.includes('swap');
+      return perp ? { market: 'crypto_perp', costBps: 10, exchange: ex, type } : { market: 'crypto_spot', costBps: 25, exchange: ex, type };
+    }
+    if (['stock', 'fund', 'dr', 'structured'].includes(type) || specs.includes('etf') || specs.includes('common')) {
+      return { market: 'stock', costBps: 10, exchange: ex, type };
+    }
+    return { market: type || 'unknown', costBps: 10, exchange: ex, type, note: '非加密／美股：預設 10bp，請依實際費率用 TVC.edge({ costBps }) 覆寫' };
+  }
+
+  /**
+   * 依 America/New_York 時鐘（自動跟隨美東夏令時間）分類「現在」的交易時段。
    */
   function nySession(unixSec) {
     const dt = new Date((unixSec ? unixSec * 1000 : Date.now()));
@@ -536,10 +779,11 @@
   }
 
   /**
-   * 有實證支持的「趨勢／動能＋執行摩擦＋時段＋非對稱出場」狀態（v1.4，見 references/evidence.md）。
+   * 有實證支持的「趨勢／動能＋執行摩擦＋時段＋出場」狀態（v1.5，見 references/evidence.md）。
    * 注意最後一根可能還沒收盤；donchian 的 high/low 是「不含最後一根」的前 N 根高低點（收盤突破它才算訊號）。
+   * opts.costBps：覆寫來回成本（bps），例如現貨掛單 maker 費率較低時。
    */
-  function edge() {
+  function edge(opts = {}) {
     const bs = bars(5000);
     if (bs.length < 60) throw new Error('K 線不足 60 根，無法計算趨勢狀態。');
     const cl = bs.map((b) => b.close);
@@ -566,15 +810,27 @@
     const c20 = chan(20, n - 1), c55 = chan(55, n - 1);
     const r = (v) => (v == null ? null : Number((v * 100).toFixed(2)));
 
-    // 執行摩擦閘門：1.5×ATR 停損寬度下，來回成本吃掉多少 R（自家回測：1H 兩平成本 ≤ 11bp）
+    // 執行摩擦閘門：1.5×ATR 停損寬度下，來回成本吃掉多少 R（自家回測：1H 兩平成本 ≤ 11bp）。成本依市場而定
+    const res = chart().resolution();
+    const mk = marketInfo();
+    const costBps = Number.isFinite(Number(opts.costBps)) ? Number(opts.costBps) : mk.costBps;
     const atr14 = calcAtr(bs, 14);
     const riskDist = atr14 > 0 ? 1.5 * atr14 : null;
     const riskFrac = riskDist && last.close > 0 ? riskDist / last.close : null;
-    const spotCostR = riskFrac ? Number((0.0025 / riskFrac).toFixed(3)) : null;
-    const perpCostR = riskFrac ? Number((0.0010 / riskFrac).toFixed(3)) : null;
-    const highFriction = spotCostR != null && spotCostR > 0.12;
-    const recent20Cl = cl.slice(-20);
-    const hhClose20 = Math.max(...recent20Cl), llClose20 = Math.min(...recent20Cl);
+    const cR = (bps) => (riskFrac ? Number((bps / 1e4 / riskFrac).toFixed(3)) : null);
+    const costR = cR(costBps);
+    const highFriction = costR != null && costR > 0.12;
+    const isCrypto = mk.market.startsWith('crypto');
+    // 已有趨勢持倉的移動停損參考：近 20 根最高（低）價 ∓ 2×ATR（與回測的吊燈出場一樣追蹤極值）
+    const w20 = bs.slice(-20);
+    const hh20 = Math.max(...w20.map((b) => b.high)), ll20 = Math.min(...w20.map((b) => b.low));
+    const pz = bs.length >= 60 ? detectPatterns(bs).structStop : null;
+    const intraday = isIntraday(res);
+    let session = null;
+    if (intraday) {
+      session = { ...nySession(), basis: '現在的紐約時間（不是最後一根 K 棒）' };
+      if (!isCrypto) session.volNote = '量能／振幅倍數來自加密貨幣資料，不適用此市場';
+    }
 
     return {
       symbol: symbolKey(), resolution: chart().resolution(), lastClose: roundPrice(last.close), lastBarTime: last.time,
@@ -584,25 +840,33 @@
       donchian20: c20 && { high: roundPrice(c20.high), low: roundPrice(c20.low), lastBreakout: lastBreakout(20) },
       donchian55: c55 && { high: roundPrice(c55.high), low: roundPrice(c55.low), lastBreakout: lastBreakout(55) },
       friction: {
+        market: mk.market,                               // crypto_spot／crypto_perp／stock／其他
+        costBps,                                         // 這次採用的來回成本
         riskDistPct: r(riskFrac),                        // 1.5×ATR 初始停損寬度（%）
-        spotCostR,                                       // 現貨來回 25bp 吃掉多少 R
-        perpCostR,                                       // 永續來回 10bp 吃掉多少 R
-        highFriction,                                    // >0.12R 即高摩擦（如 1H），實證扣費後幾乎必虧
+        costR,                                           // 來回成本吃掉多少 R
+        spotCostR: isCrypto ? cR(25) : null,             // 加密：現貨 25bp 時
+        perpCostR: isCrypto ? cR(10) : null,             // 加密：永續 10bp 時
+        highFriction,                                    // costR > 0.12R 即高摩擦（如加密 1H），實證扣費後幾乎必虧
         note: highFriction
-          ? '高摩擦警示：1.5×ATR 停損過窄，現貨來回成本超過 0.12R，不建議直接開單（改看 4H/1D）'
+          ? `高摩擦警示：1.5×ATR 停損過窄，來回 ${costBps}bp 成本超過 0.12R，不建議直接開單（改看 4H/1D）`
           : '摩擦可控：停損距離足以吸收交易成本（仍須配合日線方向）',
+        ...(mk.note ? { marketNote: mk.note } : {}),
       },
-      session: nySession(last.time),
+      session,                                           // 只在 1H／4H 等日內時框回傳；日線以上為 null（時段無意義）
       execution: atr14 > 0 ? {
         atr14: roundPrice(atr14),
-        stop15Atr: { long: roundPrice(last.close - riskDist), short: roundPrice(last.close + riskDist) },
+        stop15Atr: { long: roundPrice(last.close - riskDist), short: roundPrice(last.close + riskDist) },   // 新單初始停損（1D）
         breakeven1R: { long: roundPrice(last.close + riskDist), short: roundPrice(last.close - riskDist) },
         target3R: { long: roundPrice(last.close + 3 * riskDist), short: roundPrice(last.close - 3 * riskDist) },
-        chandelier2Atr: { long: roundPrice(hhClose20 - 2 * atr14), short: roundPrice(llClose20 + 2 * atr14) },
+        structStop: pz,                                  // 新單初始停損（4H）：最近確認擺盪點外 0.25×ATR，valid＝0.3～6 ATR
+        existingTrendTrail2Atr: {                        // 已有趨勢持倉的移動停損參考，不是新單的初始停損
+          long: roundPrice(hh20 - 2 * atr14), short: roundPrice(ll20 + 2 * atr14),
+          note: '持倉中才用：近 20 根最高價 −2×ATR（多）／最低價 +2×ATR（空），只往有利方向移動',
+        },
         avoidLimitPullbackOnBreakout: true,              // 實證顯示突破等回踩限價單會錯過大波段、吃滿假突破
-        byTimeframe: {                                   // v1.4 型態進出場研究（訓練 ≤2022／驗證 2023–24／保留 2025–26 都較好的做法）
-          '1D': '1.5×ATR 停損，+1R 移保本看 3R；或 2×ATR 吊燈移動停損',
-          '4H': '結構停損（型態極值外 0.25×ATR）＋ 1:2 停利',
+        byTimeframe: {                                   // 型態進出場研究（訓練 ≤2022／驗證 2023–24／保留 2025–26 都較好的做法）
+          '1D': '新單 stop15Atr，+1R 移保本看 3R；或 2×ATR 吊燈移動停損',
+          '4H': 'structStop（擺盪點外 0.25×ATR）＋ 1:2 停利；只在來回 ≤10bp（永續／掛單）評估，現貨 25bp 不適用',
           '1H': '現貨 25bp 成本下所有出場都虧（兩平 ≤ 11bp），只用來細修進場',
           entry: 'W/M 收盤確認突破頸線、次根進場，不等回測；波段多單用突破前高，不買更高低點；斐波那契只當觀察區',
           avoid: '量度目標一次全出、週末低量突破、逆日線方向',
@@ -611,12 +875,18 @@
     };
   }
 
-  /** 一次完成：補足歷史 → 支撐壓力＋指標＋SMC＋趨勢狀態（建議分析時都用這個） */
+  /**
+   * 一次完成：補足歷史 → 趨勢狀態＋支撐壓力＋順勢結構＋型態座標＋指標（建議分析時都用這個）。
+   * 預設不含 FVG／訂單塊（回測無優勢）；使用者指定要看再呼叫 TVC.smc()。
+   */
   async function analyze(n = 300, history = 1000) {
     const load = await ensureBars(Math.max(history, n));
-    return { info: info(), load, edge: edge(), levels: levels(n), smc: smc(n), studies: studies() };
+    return { info: info(), load, edge: edge(), levels: levels(n), structure: structure(n), patterns: patterns(n), studies: studies() };
   }
 
-  window.TVC = { version: '1.4.0', info, bars, ensureBars, analyze, edge, studies, levels, smc, draw, clearAi, listAi, setSymbol, setResolution };
+  window.TVC = {
+    version: '1.5.0', info, bars, ensureBars, analyze, edge, studies, levels, structure, patterns, detectPatterns,
+    smc, draw, clearAi, listAi, setSymbol, setResolution,
+  };
   return { ok: true, version: window.TVC.version, ...info() };
 })();
