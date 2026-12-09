@@ -168,5 +168,62 @@ for (let i = 0; i < 400; i++) {
   ok(c.remainingTracked === 0 && st.shapes.size === 0, 'clearAi() removes only and all AI shapes', c);
 }
 
+// ── 6. triangle fields (v1.6) == Python reference (ta-backtest triangle_study definitions) ──
+const near = (x, y, tol) => (x == null && y == null) || (x != null && y != null && Math.abs(x - y) <= tol);
+for (const [name, res] of [['BTCUSDT_1d', '1D'], ['ETHUSDT_4h', '240']]) {
+  const bars = fx(`${name}.bars.json`), ref = fx(`${name}.triangles.json`);
+  const bs = bars.map((v) => ({ time: v[0], open: v[1], high: v[2], low: v[3], close: v[4], volume: v[5] }));
+  const { TVC } = mount({ bars, symbol: `BINANCE:${name.split('_')[0]}`, res, si: CRYPTO });
+  const js = TVC.detectPatterns(bs).triangles;
+  ok(js.length === ref.length && js.every((t, q) => t.patternConfirmTime === bars[ref[q].F][0]), `${name}: same triangles as Python (${ref.length})`,
+    { js: js.length, py: ref.length });
+  const bad = [];
+  ref.forEach((p, q) => {
+    const t = js[q];
+    if (!t) return;
+    if ((t.setup === 'waiting') !== p.inside) bad.push(['setup', p.F]);
+    if (p.k == null) { if (t.status === 'triggered') bad.push(['status', p.F]); return; }
+    if (!t.trigger || t.trigger.time !== bars[p.k][0] || (t.side === 'long' ? 1 : -1) !== p.side) bad.push(['trigger', p.F]);
+    if (t.beyondLastSwing !== p.beyond) bad.push(['beyond', p.F]);
+    if (!near(t.apexFrac, p.apexFrac, 0.006)) bad.push(['apexFrac', p.F, t.apexFrac, p.apexFrac]);
+    if ((t.busted ? t.busted.time : null) !== (p.bustK == null ? null : bars[p.bustK][0])) bad.push(['busted', p.F]);
+    if (t.busted && (t.busted.side === t.side || Math.abs(Math.abs(t.busted.target1to2 - t.busted.entryRef) / Math.abs(t.busted.entryRef - t.busted.stop) - 2) > 0.01)) bad.push(['bustedPlan', p.F]);
+    const pl = t.plan, R = (leg) => Math.abs(pl.entry - leg.stop);
+    for (const leg of [pl.struct, pl.atr15]) {
+      if (Math.abs(Math.abs(leg.target3R - pl.entry) - 3 * R(leg)) > 1e-6 * pl.entry + 0.02 || Math.abs(Math.abs(leg.be1R - pl.entry) - R(leg)) > 1e-6 * pl.entry + 0.02) bad.push(['plan', p.F]);
+    }
+    if (pl.struct.riskAtr < 0.99 || pl.struct.riskAtr > 4.01 || Math.abs(pl.atr15.riskAtr - 1.5) > 0.01) bad.push(['stopAtr', p.F, pl.struct.riskAtr]);
+    if ('oco' in t) bad.push(['oco on triggered', p.F]);
+  });
+  ok(bad.length === 0, `${name}: setup / trigger / beyondLastSwing / apexFrac / busted / plan match Python`, bad.slice(0, 5));
+  ok(ref.some((p) => p.inside) && ref.some((p) => !p.inside) && ref.some((p) => p.bustK != null), `${name}: fixture covers both setups and a busted case`);
+
+  // Pending triangle: cut history just before a 'waiting' triangle's breakout bar.
+  const p = ref.find((x) => x.inside && x.k != null && x.k >= x.F + 3);
+  const cut = bs.slice(0, p.k);
+  const pend = TVC.detectPatterns(cut).triangles.find((t) => t.patternConfirmTime === bars[p.F][0]);
+  const o = pend && pend.oco;
+  ok(pend && pend.status === 'pending' && o, `${name}: pending waiting triangle has OCO levels`, pend);
+  if (o) {
+    const slope = (o.next[0].buyStop - o.buyStop), slopeL = (o.next[0].sellStop - o.sellStop);
+    ok(o.forBarTime === bars[p.k][0] && o.buyStop > o.sellStop, `${name}: OCO is for the next bar, buy above sell`, o);
+    ok(Math.abs((o.next[1].buyStop - o.next[0].buyStop) - slope) < 0.02 && Math.abs((o.next[1].sellStop - o.next[0].sellStop) - slopeL) < 0.02,
+      `${name}: OCO levels follow the trend lines`, o);
+    ok(o.long.entry === o.buyStop && o.short.entry === o.sellStop && o.long.atr15.stop < o.buyStop && o.short.atr15.stop > o.sellStop,
+      `${name}: OCO plans start at the order prices`, o);
+    const up = p.side > 0;
+    ok(up ? bars[p.k][2] >= o.buyStop : bars[p.k][3] <= o.sellStop, `${name}: the breakout bar reaches the OCO price on the break side`);
+    const fm = TVC.detectPatterns(bs.slice(0, p.k), { forming: true }).triangles.find((t) => t.patternConfirmTime === bars[p.F][0]);
+    ok(fm && fm.oco && fm.oco.forBarTime === bars[p.k - 1][0], `${name}: forming last bar -> OCO is for the current bar`, fm && fm.oco);
+  }
+  // patterns(): timeframe rules + warnings
+  const all = TVC.patterns(1500, { maxAgeBars: 1500 });
+  ok(typeof all.triangleRules === 'string' && (res === '1D' ? /oco/.test(all.triangleRules) : /紙上/.test(all.triangleRules)),
+    `${name}: triangleRules for the timeframe`, all.triangleRules);
+  ok(all.triangles.every((t) => Array.isArray(t.warnings)), `${name}: every triangle has warnings[]`);
+  ok(all.triangles.every((t) => (t.beyondLastSwing === false) === t.warnings.some((w) => /斜線/.test(w))), `${name}: line-only warning`);
+  ok(all.triangles.every((t) => (res === '240' && t.apexFrac >= 0.9) === t.warnings.some((w) => /頂點 90%/.test(w))), `${name}: 4H apex>=90% warning only on 4H`);
+}
+
 console.log(`${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

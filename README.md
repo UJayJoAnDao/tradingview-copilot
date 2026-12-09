@@ -46,7 +46,8 @@ Claude Code 或 Claude 桌面版 ＋ Claude in Chrome 擴充功能。把整個�
 （info＝商品與時框，edge＝趨勢與動能狀態（trendBias、20/60 根動能、Donchian 20/55 通道與最近突破）、
 依市場的交易成本 friction、各時框的停損價位 execution，
 levels＝支撐壓力區／ATR／EMA20/50/200／RSI14／波段高低，structure＝目前趨勢與順勢 BOS，
-patterns＝W 底／M 頂／三角收斂的精確座標（頸線、上下緣、觸發 K 棒、結構停損、1:2 目標），
+patterns＝W 底／M 頂／三角收斂的精確座標（頸線、上下緣、觸發 K 棒、結構停損、1:2 目標；三角收斂另有
+setup、oco 雙向掛單價位、plan 停損與 3R 目標、busted、warnings，triangleRules＝依時框的做法），
 coverage＝實際用了哪段期間的 K 線；所有時間是 Unix 秒）。
 
 規則：
@@ -58,6 +59,8 @@ coverage＝實際用了哪段期間的 K 線；所有時間是 Unix 秒）。
    FVG 不要當「會被回補的磁鐵」；1 小時以下時框扣成本後是負期望。主要設定要標證據等級（強／中／弱／無）。
    突破要等收盤確認（patterns 的 trigger.unconfirmed 為 true 代表還沒收盤），次根進場，不等回測。
    停損：日線用 edge.execution.stop15Atr（+1R 移保本、看 3R）；4H 用 structStop（valid 為 true 才用）＋ 1:2。
+   三角收斂：突破前不猜方向、不在三角形裡進場；照 patterns.triangleRules 做（加密日線可用 oco 雙向停損掛單，
+   每根日 K 收盤後更新價位；4H 只做紙上記錄、不用日線趨勢濾網；1H 不做），並列出每個三角形的 warnings。
    畫型態一律用 patterns 的座標，不要自己目測。
 4. 條列：(1) 趨勢與動能（先看 edge）、市場結構 (2) 關鍵支撐與壓力 (3) 進場／停損／停利與盈虧比
    （至少 1:2；沒有好機會就直說「目前無明確設定」並說明在等什麼）(4) 觀點失效價位。
@@ -85,6 +88,7 @@ node tests/offline.test.mjs
 ```
 
 測試用假的 `TradingViewApi` 餵入固定 K 線，檢查：ZigZag 擺盪點、W 底／M 頂、三角收斂、BOS／CHoCH 與 Python 回測版逐筆相同；
+三角收斂的 setup、apexFrac、是否過最後擺盪點、失敗反向也和 Python 相同，雙向掛單價位跟著趨勢線走；
 `analyze()` 預設不含 FVG／訂單塊；摩擦成本依市場（加密現貨 25bp、永續 10bp、美股 10bp）；日線不回傳時段；畫圖與 `clearAi()` 正常。
 
 ## 安全說明

@@ -379,6 +379,17 @@
     return m ? Number(m[1] || 1) * { S: 1, H: 3600, D: 86400, W: 604800, M: 2592000 }[m[2]] : null;
   };
   const isIntraday = (res) => { const s = resSec(res); return s != null && s < 86400; };
+
+  // 三角收斂的時框規則（ta-backtest 三角收斂研究＋另一份獨立研究交叉比對，2026-12-09）
+  const TRIANGLE_RULES = {
+    '1D+': '加密日線是唯一兩份研究三期都為正的設定：setup=waiting 的三角形用 oco 雙向停損掛單（上緣上方買、下緣下方賣，'
+      + '每根日 K 收盤後依 oco.next 更新價位，成交一邊就取消另一邊），或收盤突破次根開盤進場。停損 plan.struct（最後反向擺盪點外 0.25×ATR，'
+      + '限 1～4 ATR）或 plan.atr15，+1R 移保本、看 3R。不在三角形裡進場、不做邊線反彈、不依趨勢或形狀猜方向；三角收斂不套用日線趨勢濾網。'
+      + '美股日線沒有優勢。仍是待前向驗證的候選。',
+    '4H': '4H 三角收斂只做紙上記錄：保留期約 0。只用收盤突破、次根開盤進場，不掛盤中單（OCO）；不套用日線趨勢濾網（三段期間會翻號）；'
+      + 'apexFrac ≥ 0.9 降級。突破後 15 根內收盤反穿另一側（busted）＝失敗反向候選，也只做紙上記錄。',
+    intraday: '1H 以下的三角收斂扣成本後全為負：不做，只用來細修高時框的進場點。',
+  };
   const r2 = (v) => (Number.isFinite(v) ? Number(v.toFixed(2)) : null);
 
   // 每根的 ATR14（前 14 根真實波幅的簡單平均；第一根用 high-low），與 ta-backtest indicators.atr 相同
@@ -490,15 +501,58 @@
             if (status === 'triggered') events.push({ type: 'Triangle', k, side: sd });
             const e = k ?? n - 1, ak = a[e];
             const sLong = ls[1].price - buf * ak, sShort = hs[1].price + buf * ak;
-            tri.push({
+            // 三角收斂研究（兩份獨立回測交叉比對，2026-12-09）新增的欄位
+            const F = p2.confirm;
+            const insideAtConfirm = c[F] <= up(F) && c[F] >= lo(F);
+            const apexIdx = su < sl ? (ls[1].price - hs[1].price + su * hs[1].i - sl * ls[1].i) / (su - sl) : Infinity;
+            const apexFrac = Number.isFinite(apexIdx) && apexIdx > Q[0].i ? r2((e - Q[0].i) / (apexIdx - Q[0].i)) : null;
+            // 停損兩種：最後反向擺盪點外 0.25×ATR（距離限制在 1～4 ATR），或 1.5×ATR；都是 +1R 移保本、看 3R
+            const plan = (sdx, entry, aa) => {
+              const raw = sdx > 0 ? entry - (ls[1].price - buf * aa) : hs[1].price + buf * aa - entry;
+              const leg = (d) => ({ stop: P(entry - sdx * d), be1R: P(entry + sdx * d), target3R: P(entry + 3 * sdx * d), riskAtr: r2(d / aa) });
+              return { entry: P(entry), struct: { ...leg(Math.min(Math.max(raw, aa), 4 * aa)), clamped: raw < aa || raw > 4 * aa }, atr15: leg(1.5 * aa) };
+            };
+            const t = {
               type: 'triangle', status, side: sd > 0 ? 'long' : sd < 0 ? 'short' : null,
               upper: { startTime: T(hs[0].i), startPrice: P(hs[0].price), endTime: T(e), endPrice: P(up(e)) },
               lower: { startTime: T(ls[0].i), startPrice: P(ls[0].price), endTime: T(e), endPrice: P(lo(e)) },
               patternConfirmTime: T(p2.confirm),
+              setup: insideAtConfirm ? 'waiting' : 'breakoutAtConfirm',   // 確認時仍在線內＝等待中；已在線外＝直接當收盤突破
+              lastSwing: { high: P(hs[1].price), low: P(ls[1].price) },
+              apexFrac,                                                // 突破（或目前）走到頂點的比例
               trigger: trig(k),
               breakoutLevel: { long: P(up(e)), short: P(lo(e)) },  // 未觸發時＝目前上下緣，收盤突破才算
               structStop: sd > 0 ? P(sLong) : sd < 0 ? P(sShort) : { long: P(sLong), short: P(sShort) },
-            });
+            };
+            if (k != null) {
+              t.beyondLastSwing = sd > 0 ? c[k] > hs[1].price : c[k] < ls[1].price;   // false＝只穿過斜線
+              t.plan = plan(sd, c[k], ak);                                            // 參考價＝觸發收盤，實際在次根開盤進場
+              // 失敗反向（Busted）：突破後 15 根內收盤反穿另一側（突破時的下緣與最後擺盪點較遠者）
+              const lvl = sd > 0 ? Math.min(lo(k), ls[1].price) : Math.max(up(k), hs[1].price);
+              for (let q = k + 1; q <= Math.min(k + 15, n - 1); q++) {
+                if (sd > 0 ? c[q] < lvl : c[q] > lvl) {
+                  const d = 1.5 * a[q];                                                 // 回測規則：1.5×ATR、1:2、次根開盤
+                  t.busted = { ...trig(q), side: sd > 0 ? 'short' : 'long', level: P(lvl),
+                    entryRef: P(c[q]), stop: P(c[q] + sd * d), target1to2: P(c[q] - 2 * sd * d) };
+                  break;
+                }
+              }
+            } else if (status === 'pending') {
+              // 雙向停損掛單（OCO）：價位隨趨勢線移動，每根 K 棒收盤後都要更新
+              const ob = opts.forming ? n - 1 : n, bar = opts.barSec || (n > 1 ? bs[n - 1].time - bs[n - 2].time : 0);
+              const aa = a[opts.forming && n > 1 ? n - 2 : n - 1];
+              const at = (idx) => bs[n - 1].time + (idx - (n - 1)) * bar;
+              if (up(ob) > lo(ob) && aa > 0) {
+                const L = bs[n - 1], hitU = opts.forming && L.high >= up(ob), hitL = opts.forming && L.low <= lo(ob);
+                t.oco = {
+                  forBarTime: at(ob), buyStop: P(up(ob)), sellStop: P(lo(ob)),
+                  next: [1, 2].map((j) => ({ time: at(ob + j), buyStop: P(up(ob + j)), sellStop: P(lo(ob + j)) })),
+                  long: plan(1, up(ob), aa), short: plan(-1, lo(ob), aa),
+                  touchedThisBar: hitU && hitL ? 'both' : hitU ? 'buy' : hitL ? 'sell' : null,
+                };
+              }
+            }
+            tri.push(t);
           }
         }
       }
@@ -531,16 +585,21 @@
     const sec = resSec(chart().resolution());
     const last = all[all.length - 1];
     const forming = sec != null && last.time + sec > Date.now() / 1000;
-    const r = detectPatterns(all, { forming });
+    const r = detectPatterns(all, { forming, barSec: sec });
     const cutoff = all[Math.max(0, all.length - Math.max(20, Number(n) || 300))].time;
     const live = (p) => p.patternConfirmTime >= cutoff
       && (p.status === 'pending' || (p.status === 'triggered' && p.trigger.barsAgo <= maxAge));
-    const seen = new Set();
-    const tri = r.triangles.filter(live).filter((t) => {
-      const key = t.trigger ? `${t.trigger.time}|${t.side}` : 'pending';
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
+    // 同一個觸發（或同時都在等待）的三角形只留最新畫出的那個：還沒突破前又出現新三角形＝重畫，用最新的線
+    const byKey = new Map();
+    for (const t of r.triangles.filter(live)) byKey.set(t.trigger ? `${t.trigger.time}|${t.side}` : 'pending', t);
+    const tf = sec == null ? null : sec >= 86400 ? '1D+' : sec >= 14400 ? '4H' : 'intraday';
+    const tri = [...byKey.values()].sort((x, y) => x.patternConfirmTime - y.patternConfirmTime).map((t) => {
+      const warn = [];
+      if (tf === '4H' && t.apexFrac != null && t.apexFrac >= 0.9) warn.push('4H 走到頂點 90% 以上才突破：降級');
+      if (t.beyondLastSwing === false) warn.push('只穿過斜線、收盤沒過最後擺盪點：不一定是真突破，降級');
+      if (t.setup === 'breakoutAtConfirm') warn.push('確認時價格已在線外：沒有等待期，直接當收盤突破處理');
+      if (t.oco && t.oco.touchedThisBar) warn.push('這根 K 棒盤中已碰到掛單價：依成交那一邊管理部位，取消另一邊');
+      return { ...t, warnings: warn };
     });
     return {
       symbol: symbolKey(), resolution: chart().resolution(), lastClose: roundPrice(last.close), lastBarTime: last.time,
@@ -552,6 +611,7 @@
       structStop: r.structStop,
       rules: 'W/M、三角收斂：收盤突破頸線／趨勢線才算觸發、次根開盤進場、不等回測；trigger.unconfirmed＝最後一根尚未收盤。'
         + '停損：1D 用 1.5×ATR（+1R 移保本看 3R）或 2×ATR 吊燈；4H 用 structStop（0.3～6 ATR 內才有效）＋ 1:2。measuredMove 回測最差。',
+      triangleRules: TRIANGLE_RULES[tf] || TRIANGLE_RULES.intraday,
     };
   }
 
@@ -869,7 +929,8 @@
           '4H': 'structStop（擺盪點外 0.25×ATR）＋ 1:2 停利；只在來回 ≤10bp（永續／掛單）評估，現貨 25bp 不適用',
           '1H': '現貨 25bp 成本下所有出場都虧（兩平 ≤ 11bp），只用來細修進場',
           entry: 'W/M 收盤確認突破頸線、次根進場，不等回測；波段多單用突破前高，不買更高低點；斐波那契只當觀察區',
-          avoid: '量度目標一次全出、週末低量突破、逆日線方向',
+          triangle: '見 patterns().triangleRules：1D 用 oco 雙向掛單或收盤突破；4H 只做紙上記錄、不用日線濾網；1H 不做',
+          avoid: '量度目標一次全出、週末低量突破、逆日線方向（三角收斂例外）',
         },
       } : null,
     };
@@ -885,7 +946,7 @@
   }
 
   window.TVC = {
-    version: '1.5.0', info, bars, ensureBars, analyze, edge, studies, levels, structure, patterns, detectPatterns,
+    version: '1.6.0', info, bars, ensureBars, analyze, edge, studies, levels, structure, patterns, detectPatterns,
     smc, draw, clearAi, listAi, setSymbol, setResolution,
   };
   return { ok: true, version: window.TVC.version, ...info() };

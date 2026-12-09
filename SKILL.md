@@ -41,7 +41,7 @@ description: 不用任何 LLM API Key，直接操作使用者瀏覽器裡已開�
 |---|---|
 | `await TVC.analyze(n=300, history=1000)` | 補載歷史 → 回傳 `{info, load, edge, levels, structure, patterns, studies}`，分析一律用這個 |
 | `TVC.edge({costBps?})` | 趨勢／動能＋摩擦＋出場：`trendBias`、`aboveSma{50,100,200}`、`momentumPct{ret20,ret60}`、`donchian20/55`、`friction{market,costBps,costR,highFriction,…}`、`session`（日內時框才有，日線以上為 `null`）、`execution{stop15Atr,breakeven1R,target3R,structStop,existingTrendTrail2Atr,byTimeframe}` |
-| `TVC.patterns(n=300, {maxAgeBars:60})` | 無未來函數的 ATR ZigZag（2×ATR）型態座標：`wm[]`（W 底／M 頂）、`triangles[]`（只列等待突破中的，或 60 根內已觸發的）、`swings[]`（已確認擺盪點）、`structStop{long,short}`、`lastBarForming` |
+| `TVC.patterns(n=300, {maxAgeBars:60})` | 無未來函數的 ATR ZigZag（2×ATR）型態座標：`wm[]`（W 底／M 頂）、`triangles[]`（只列等待突破中的，或 60 根內已觸發的；含 `setup`、`oco`、`plan`、`busted`、`warnings`）、`triangleRules`（依時框的三角收斂做法）、`swings[]`（已確認擺盪點）、`structStop{long,short}`、`lastBarForming` |
 | `TVC.structure(n=300)` | `marketBias`、`lastBreak`、`trendBos[]`（目前這段趨勢裡的順勢 BOS） |
 | `await TVC.ensureBars(n)` | 往左補載到至少 n 根（到最早資料為止），回傳 `{before, loaded, endOfData}` |
 | `TVC.info()` | 商品、時框、已載入 K 線數與起始日期、可視時間範圍、目前 AI 繪圖數 |
@@ -60,7 +60,13 @@ description: 不用任何 LLM API Key，直接操作使用者瀏覽器裡已開�
 
 `patterns` 每個型態：
 - `wm[]`：`type`（double_bottom／double_top）、`status`（triggered＝已收盤突破頸線；pending＝型態成立、等突破）、`points[3]`（第一底、頸線點、第二底的時間與價格）、`neckline{price,startTime,endTime}`、`trigger{time,close,barsAgo,unconfirmed}`、`structStop`、`entryRef`、`target1to2`、`measuredMove`（教科書目標，回測最差）。
-- `triangles[]`：`upper`／`lower`（各自的 `startTime,startPrice,endTime,endPrice`，直接拿去畫 `trend_line`）、`breakoutLevel{long,short}`、`trigger`、`structStop`。
+- `triangles[]`：`upper`／`lower`（各自的 `startTime,startPrice,endTime,endPrice`，直接拿去畫 `trend_line`）、`breakoutLevel{long,short}`、`trigger`、`structStop`，以及：
+  - `setup`：`waiting`＝第 4 個轉折確認時價格還在兩條線之間（真正在等的三角形）；`breakoutAtConfirm`＝確認時已在線外，沒有等待期，直接當收盤突破處理。
+  - `lastSwing{high,low}`、`apexFrac`（突破或目前走到頂點的比例）。
+  - 等待中（`status:'pending'`）才有 `oco`：`forBarTime` 這根 K 棒的 `buyStop`／`sellStop`、`next[]`（之後兩根的價位，線是斜的，每根收盤後要更新）、`long`／`short` 兩套計畫、`touchedThisBar`（盤中已碰到哪一邊）。
+  - 已觸發才有 `beyondLastSwing`（false＝只穿過斜線）、`plan`（參考價＝觸發收盤）、`busted`（15 根內收盤反穿另一側＝失敗反向，1.5×ATR、1:2）。
+  - `plan`／`oco.long|short`：`struct`（最後反向擺盪點外 0.25×ATR，距離限 1～4 ATR，`clamped` 表示被限制過）與 `atr15`（1.5×ATR），各有 `stop`、`be1R`、`target3R`、`riskAtr`。
+  - `warnings[]`：降級理由（4H 頂點 ≥ 90%、只穿過斜線、確認時已在線外、盤中已碰到掛單價）。
 - `trigger.unconfirmed === true`：觸發在還沒收盤的最後一根，**要等收盤確認**，不能說已突破。
 - `structStop.long/short`：最近確認擺盪點外 0.25×ATR；`valid` 為 false（離現價 <0.3 或 >6 ATR）就不要用它當 4H 停損。
 
@@ -107,6 +113,13 @@ description: 不用任何 LLM API Key，直接操作使用者瀏覽器裡已開�
   - **W底／M頂**用**收盤確認突破頸線**、次根進場；不要等回測頸線掛限價（成交的多半是失敗的突破），也不要晚一根。
   - **波段多單**用「突破前一個擺盪高點」，不要「買更高低點」（4H、1D 三段期間都較好；空單沒有一致結果）。
   - **斐波那契**價位只當觀察區：和假價位 0.45／0.70 表現相同。
+- **三角收斂**（兩份獨立回測交叉比對，照 `patterns().triangleRules`）：
+  - 突破前**不猜方向**：日線趨勢、形狀（上升／下降三角）都約五成；價格靠近哪條線也只有 60–68%。不在三角形裡進場、不做邊線反彈。
+  - **加密日線**：`setup:'waiting'` 的三角形用 `oco` 雙向停損掛單（上緣上方買進停損、下緣下方賣出停損，成交一邊取消另一邊），每根日 K 收盤後依 `oco.next` 更新價位；或等收盤突破、次根開盤進場。停損 `plan.struct` 或 `plan.atr15`，+1R 移保本、看 3R。這是兩份研究三期都為正的唯一設定，但仍是待前向驗證的候選。
+  - **4H**：只做紙上記錄。用收盤突破，不掛盤中單；**不套用日線趨勢濾網**（順逆的優劣在三段期間會翻號）；`apexFrac ≥ 0.9` 降級；`busted` 只記錄、不實單。
+  - **1H 以下、美股日線**：沒有優勢，不做。
+  - `beyondLastSwing === false`（只穿過斜線）要降級；上升三角被斜線「跌破」多半是斜線追上價格，不是真的跌破。
+  - 預期勝率約 25%，多數是保本或小虧，靠少數 3R 撐起獲利。
 - 報告必須檢查 `edge().friction` 與 `edge().session`：
   - `friction` 依市場算成本：加密現貨 25bp、永續 10bp、美股／ETF 10bp（`friction.market`）。使用者有實際費率就用 `TVC.edge({ costBps })` 覆寫。
   - `friction.highFriction === true`（`costR > 0.12R`，例如加密 1H）：明確警示摩擦過高、不建議直接開單。
@@ -129,7 +142,8 @@ description: 不用任何 LLM API Key，直接操作使用者瀏覽器裡已開�
 |---|---|---|---|
 | 順日線趨勢的突破／動能：Donchian 20/55 收盤突破、順勢 BOS、三角收斂與雙頂底頸線收盤突破、大實體位移 K（FVG 形成） | **弱～中**（修正後日線扣成本 +0.11～+0.15R／筆，12 幣中 9～11 個為正，但 95% 區間都跨零） | 無 | 首選設定，但只是研究假設；4H 只有 Donchian55＋日線同向勉強為正（+0.02R） |
 | 持倉型趨勢濾網：收盤 > SMA50、20～60 日動能 > 0 | **中～強**（Sharpe 與回撤都勝過一直持有） | 弱（只降回撤、不增報酬） | 決定「能不能做多／該不該減碼」 |
-| 多時框：只做與日線 `trendBias` 同向的 4H／1H 訊號 | **有幫助但幅度小**（改善多半來自日線方向本身，不是型態） | — | 逆日線方向的設定降級 |
+| 多時框：只做與日線 `trendBias` 同向的 4H／1H 訊號 | **有幫助但幅度小**（改善多半來自日線方向本身，不是型態） | — | 逆日線方向的設定降級；**三角收斂例外**（4H 三角順逆日線的優劣跨期翻號，不當濾網） |
+| 三角收斂：加密日線雙向停損掛單（OCO）＋ 1.5×ATR／結構停損、+1R 保本、3R | **弱～中**（兩份獨立回測三期都為正，約 +0.14～+0.35R；區間多半跨零） | 無 | 唯一建議的三角收斂實單設定，仍待前向驗證；4H 只做紙上、1H 不做 |
 | 進場時段（紐約時鐘：亞洲／倫敦／美盤開盤／午後／週末） | **無穩定方向優勢**（最佳時段跨期翻轉） | — | 只用來調部位與避開高成本時段，不當進場理由 |
 | 逆勢／反轉：支撐壓力區反彈、掃流動性（假跌破收回）、RSI 30/70、CHoCH 抄底摸頭、訂單塊回測 | 無（多數為負） | 無 | 不可當主要進場理由；要提就註明「回測無優勢」 |
 | 諧波（加特利、蝙蝠、蝴蝶、螃蟹）、斐波那契回撤價位 | 無（不比隨機假價位好） | 無 | 使用者要求才畫，並註明不是高勝率依據 |
