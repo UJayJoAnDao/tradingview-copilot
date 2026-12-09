@@ -383,7 +383,7 @@
   // 三角收斂的時框規則（ta-backtest 三角收斂研究＋另一份獨立研究交叉比對，2026-12-09）
   const TRIANGLE_RULES = {
     '1D+': '加密日線是唯一兩份研究三期都為正的設定：setup=waiting 的三角形用 oco 雙向停損掛單（上緣上方買、下緣下方賣，'
-      + '每根日 K 收盤後依 oco.next 更新價位，成交一邊就取消另一邊），或收盤突破次根開盤進場。停損 plan.struct（最後反向擺盪點外 0.25×ATR，'
+      + '每根日 K 收盤後依 oco.next 更新價位，成交一邊就取消另一邊；確認後第一次碰線就算成交，有 ocoTouched＝已碰過、不再新掛），或收盤突破次根開盤進場。停損 plan.struct（最後反向擺盪點外 0.25×ATR，'
       + '限 1～4 ATR）或 plan.atr15，+1R 移保本、看 3R。不在三角形裡進場、不做邊線反彈、不依趨勢或形狀猜方向；三角收斂不套用日線趨勢濾網。'
       + '美股日線沒有優勢。仍是待前向驗證的候選。',
     '4H': '4H 三角收斂只做紙上記錄：保留期約 0。只用收盤突破、次根開盤進場，不掛盤中單（OCO）；不套用日線趨勢濾網（三段期間會翻號）；'
@@ -538,6 +538,18 @@
                 }
               }
             } else if (status === 'pending') {
+              // 研究規則：確認後第一次盤中碰到上下緣＝OCO 成交日。已收完的 K 棒碰過線就不再給新掛單
+              const lastDone = opts.forming ? n - 2 : n - 1;
+              for (let kk = t0; kk <= lastDone; kk++) {
+                const hu = bs[kk].high >= up(kk), hl = bs[kk].low <= lo(kk);
+                if (hu || hl) {
+                  t.ocoTouched = { time: T(kk), side: hu && hl ? 'both' : hu ? 'buy' : 'sell', barsAgo: n - 1 - kk,
+                    buyStop: P(up(kk)), sellStop: P(lo(kk)) };
+                  break;
+                }
+              }
+            }
+            if (status === 'pending' && !t.ocoTouched) {
               // 雙向停損掛單（OCO）：價位隨趨勢線移動，每根 K 棒收盤後都要更新
               const ob = opts.forming ? n - 1 : n, bar = opts.barSec || (n > 1 ? bs[n - 1].time - bs[n - 2].time : 0);
               const aa = a[opts.forming && n > 1 ? n - 2 : n - 1];
@@ -599,6 +611,7 @@
       if (t.beyondLastSwing === false) warn.push('只穿過斜線、收盤沒過最後擺盪點：不一定是真突破，降級');
       if (t.setup === 'breakoutAtConfirm') warn.push('確認時價格已在線外：沒有等待期，直接當收盤突破處理');
       if (t.oco && t.oco.touchedThisBar) warn.push('這根 K 棒盤中已碰到掛單價：依成交那一邊管理部位，取消另一邊');
+      if (t.ocoTouched && tf === '1D+') warn.push(`線已在 ${isoDate(t.ocoTouched.time)} 盤中被碰過（研究規則那天 OCO 已成交）：不要再新掛 OCO；沒有部位就只等收盤突破`);
       return { ...t, warnings: warn };
     });
     return {
@@ -946,7 +959,7 @@
   }
 
   window.TVC = {
-    version: '1.6.0', info, bars, ensureBars, analyze, edge, studies, levels, structure, patterns, detectPatterns,
+    version: '1.6.1', info, bars, ensureBars, analyze, edge, studies, levels, structure, patterns, detectPatterns,
     smc, draw, clearAi, listAi, setSymbol, setResolution,
   };
   return { ok: true, version: window.TVC.version, ...info() };

@@ -198,8 +198,27 @@ for (const [name, res] of [['BTCUSDT_1d', '1D'], ['ETHUSDT_4h', '240']]) {
   ok(bad.length === 0, `${name}: setup / trigger / beyondLastSwing / apexFrac / busted / plan match Python`, bad.slice(0, 5));
   ok(ref.some((p) => p.inside) && ref.some((p) => !p.inside) && ref.some((p) => p.bustK != null), `${name}: fixture covers both setups and a busted case`);
 
-  // Pending triangle: cut history just before a 'waiting' triangle's breakout bar.
-  const p = ref.find((x) => x.inside && x.k != null && x.k >= x.F + 3);
+  // First intrabar touch after confirmation = the OCO fill bar (Python pokeK). Before it: fresh OCO at that bar's
+  // line prices; after it (still no close break): no new OCO, ocoTouched names the bar.
+  const touchBad = [];
+  let touchedCases = 0;
+  ref.forEach((p) => {
+    if (p.pokeK == null) return;
+    const before = TVC.detectPatterns(bs.slice(0, p.pokeK)).triangles.find((t) => t.patternConfirmTime === bars[p.F][0]);
+    if (!before || before.status !== 'pending' || !before.oco || before.ocoTouched) { touchBad.push(['before', p.F]); return; }
+    const o = before.oco, hit = bars[p.pokeK][2] >= o.buyStop || bars[p.pokeK][3] <= o.sellStop;
+    if (o.forBarTime !== bars[p.pokeK][0] || !hit) touchBad.push(['levels', p.F, o.buyStop, o.sellStop]);
+    if (p.k != null && p.k === p.pokeK) return;
+    touchedCases++;
+    const after = TVC.detectPatterns(bs.slice(0, p.pokeK + 1)).triangles.find((t) => t.patternConfirmTime === bars[p.F][0]);
+    if (!after || after.status !== 'pending' || 'oco' in after || !after.ocoTouched || after.ocoTouched.time !== bars[p.pokeK][0]) {
+      touchBad.push(['after', p.F, after && after.ocoTouched]);
+    }
+  });
+  ok(touchBad.length === 0 && touchedCases > 0, `${name}: OCO until the first touch, then ocoTouched (${touchedCases} touched-before-break cases)`, touchBad.slice(0, 4));
+
+  // Pending triangle: cut history just before a 'waiting' triangle's breakout bar (no earlier touch).
+  const p = ref.find((x) => x.inside && x.k != null && x.k >= x.F + 3 && x.pokeK === x.k);
   const cut = bs.slice(0, p.k);
   const pend = TVC.detectPatterns(cut).triangles.find((t) => t.patternConfirmTime === bars[p.F][0]);
   const o = pend && pend.oco;

@@ -19,7 +19,7 @@ description: 不用任何 LLM API Key，直接操作使用者瀏覽器裡已開�
 
 1. **開分頁**：`tabs_context_mcp` → 在自己的分頁群組開 TradingView 圖表。使用者有指定商品就帶 `?symbol=交易所:代號`（例 `https://tw.tradingview.com/chart/?symbol=BINANCE:BTCUSDT`）；使用者明確要用他目前那個分頁才用那個。
 2. **注入 helper**：讀取 `scripts/tvc.js` 全文，原封不動用 `javascript_tool` 執行一次。回傳 `{ok:true, symbol, resolution, ...}` 即成功。
-   - 注入前先檢查 `typeof window.TVC` ——同一頁已注入過（`'object'`）就不要重注。頁面重新整理後需要重注。
+   - 注入前先檢查 `window.TVC && window.TVC.version`：和 `scripts/tvc.js` 結尾的 `version` 相同就不要重注；不存在或版本較舊（技能更新過）就重注（重複執行安全，AI 繪圖追蹤表會保留）。頁面重新整理後需要重注。
    - 剛開頁時 K 線可能還沒載入：先執行 `await new Promise(r=>setTimeout(r,3000))` 再注入，或遇到「K 線尚未載入完成」就等一下重試。
 3. **讀數據**（一次呼叫取齊）：
    ```js
@@ -63,7 +63,7 @@ description: 不用任何 LLM API Key，直接操作使用者瀏覽器裡已開�
 - `triangles[]`：`upper`／`lower`（各自的 `startTime,startPrice,endTime,endPrice`，直接拿去畫 `trend_line`）、`breakoutLevel{long,short}`、`trigger`、`structStop`，以及：
   - `setup`：`waiting`＝第 4 個轉折確認時價格還在兩條線之間（真正在等的三角形）；`breakoutAtConfirm`＝確認時已在線外，沒有等待期，直接當收盤突破處理。
   - `lastSwing{high,low}`、`apexFrac`（突破或目前走到頂點的比例）。
-  - 等待中（`status:'pending'`）才有 `oco`：`forBarTime` 這根 K 棒的 `buyStop`／`sellStop`、`next[]`（之後兩根的價位，線是斜的，每根收盤後要更新）、`long`／`short` 兩套計畫、`touchedThisBar`（盤中已碰到哪一邊）。
+  - 等待中（`status:'pending'`）才有 `oco`：`forBarTime` 這根 K 棒的 `buyStop`／`sellStop`、`next[]`（之後兩根的價位，線是斜的，每根收盤後要更新）、`long`／`short` 兩套計畫、`touchedThisBar`（盤中已碰到哪一邊）。確認後已收完的 K 棒若碰過上下緣，就不給 `oco`，改回 `ocoTouched`（`time`、`side`）：研究規則是第一次碰線就算成交，之後不再重新掛單，沒有部位就只等收盤突破。
   - 已觸發才有 `beyondLastSwing`（false＝只穿過斜線）、`plan`（參考價＝觸發收盤）、`busted`（15 根內收盤反穿另一側＝失敗反向，1.5×ATR、1:2）。
   - `plan`／`oco.long|short`：`struct`（最後反向擺盪點外 0.25×ATR，距離限 1～4 ATR，`clamped` 表示被限制過）與 `atr15`（1.5×ATR），各有 `stop`、`be1R`、`target3R`、`riskAtr`。
   - `warnings[]`：降級理由（4H 頂點 ≥ 90%、只穿過斜線、確認時已在線外、盤中已碰到掛單價）。
